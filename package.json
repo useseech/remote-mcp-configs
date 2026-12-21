@@ -1,0 +1,40 @@
+{
+  "name": "remote-mcp-configs",
+  "version": "1.0.0",
+  "description": "Validated remote Streamable HTTP MCP configs for 8 clients, plus a zero-dependency validator and live MCP probe.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "mcp-matrix": "bin/mcp-matrix.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "configs",
+    "docs",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "validate:examples": "node bin/mcp-matrix.mjs validate --all",
+    "sync": "node scripts/sync.mjs",
+    "check": "node scripts/sync.mjs --check && npm test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/useseech/remote-mcp-configs.git"
+  },
+  "homepage": "https://useseech.com",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "remote-mcp",
+    "streamable-http",
+    "config",
+    "validator"
+  ]
+}

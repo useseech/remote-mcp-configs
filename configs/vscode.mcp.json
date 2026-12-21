@@ -1,0 +1,19 @@
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "seech-token",
+      "description": "seech MCP token",
+      "password": true
+    }
+  ],
+  "servers": {
+    "seech": {
+      "type": "http",
+      "url": "https://useseech.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${input:seech-token}"
+      }
+    }
+  }
+}

@@ -1,0 +1,3 @@
+[mcp_servers.seech]
+url = "https://useseech.com/mcp"
+bearer_token_env_var = "SEECH_MCP_TOKEN"

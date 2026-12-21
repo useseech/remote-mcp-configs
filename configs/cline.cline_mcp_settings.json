@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "seech": {
+      "type": "streamableHttp",
+      "url": "https://useseech.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_SEECH_MCP_TOKEN>"
+      },
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "seech": {
+        "type": "remote",
+        "url": "https://useseech.com/mcp",
+        "oauth": false,
+        "headers": {
+          "Authorization": "Bearer {env:SEECH_MCP_TOKEN}"
+        }
+      }
+    }
+  }
+}

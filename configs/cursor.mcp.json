@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "seech": {
+      "url": "https://useseech.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:SEECH_MCP_TOKEN}"
+      }
+    }
+  }
+}

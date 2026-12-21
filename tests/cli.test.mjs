@@ -51,7 +51,7 @@ test('help, version and unknown command exit codes', () => {
   assert.match(help.stdout, /validate/);
   const version = runCli(['--version']);
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '1.0.0');
+  assert.equal(version.stdout.trim(), '0.1.0');
   const unknown = runCli(['wat']);
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /Unknown command "wat"/);
@@ -91,7 +91,7 @@ test('validate supports explicit client, auto-detection, directory-like filename
   const parsed = JSON.parse(explicit.stdout);
   assert.equal(parsed.client, 'gemini');
   assert.equal(parsed.valid, true);
-  assert.equal(parsed.servers[0].url, 'https://useseech.com/mcp');
+  assert.equal(parsed.servers[0].url, 'https://mcp.example.com/mcp');
 
   const auto = runCli(['validate', 'configs/windsurf.mcp_config.json']);
   assert.equal(auto.status, 0, auto.stdout + auto.stderr);
@@ -139,7 +139,14 @@ test('validate exits 2 on usage, I/O and undetectable client errors', (t) => {
 
   const noClient = runCli(['validate', 'configs/gemini.settings.json', '--client', 'nope']);
   assert.equal(noClient.status, 2);
-  assert.match(noClient.stderr, /Unknown client/);
+  assert.match(noClient.stderr, /^error: Unknown client/);
+  assert.equal(noClient.stderr.includes('.mjs'), false);
+  assert.equal(noClient.stderr.includes('\n    at '), false);
+
+  const noProbeClient = runCli(['probe', '--url', 'https://example.com/mcp', '--client', 'nope']);
+  assert.equal(noProbeClient.status, 2);
+  assert.match(noProbeClient.stderr, /^error: Unknown client/);
+  assert.equal(noProbeClient.stderr.includes('.mjs'), false);
 
   const dir = tempDir(t);
   const ambiguous = path.join(dir, 'settings.json');
@@ -217,6 +224,25 @@ test('probe CLI runs a real local HTTP handshake, redacts secrets and handles au
   const lastAuthRequest = server.requests.filter((req) => req.path === '/auth').at(-1);
   assert.equal(lastAuthRequest.headers.authorization, `Bearer ${secret}`);
 
+  const overridePath = path.join(dir, 'override-claude.json');
+  fs.writeFileSync(overridePath, JSON.stringify({
+    mcpServers: {
+      local: {
+        type: 'http',
+        url: `${server.base}/auth`,
+        headers: { Authorization: 'Bearer wrong-token' },
+      },
+    },
+  }));
+  const overridden = await runCliAsync([
+    'probe', '--client', 'claude-code', '--file', overridePath,
+    '--header', `authorization: Bearer ${secret}`, '--json',
+  ]);
+  assert.equal(overridden.status, 0, overridden.stderr + overridden.stdout);
+  assert.equal(overridden.stdout.includes(secret), false);
+  assert.equal(JSON.parse(overridden.stdout).headerNames.includes('Authorization'), false);
+  assert.deepEqual(JSON.parse(overridden.stdout).headerNames, ['authorization']);
+
   const missingEnv = await runCliAsync(['probe', '--client', 'opencode', '--file', configPath], { env: { TEST_TOKEN: '' } });
   assert.equal(missingEnv.status, 2);
   assert.match(missingEnv.stderr, /Environment variable TEST_TOKEN is not set/);
@@ -247,6 +273,8 @@ test('probe CLI rejects bad usage with exit code 2', async () => {
     ['probe', '--url', 'not-a-url'],
     ['probe', '--url', 'https://mcp.example.com/mcp', '--timeout', '0'],
     ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'broken'],
+    ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'Accept: text/html'],
+    ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'Authorization: Bearer abc '],
   ];
   for (const args of cases) {
     const run = await runCliAsync(args);

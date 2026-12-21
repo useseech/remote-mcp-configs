@@ -4,6 +4,7 @@ import { parseToml } from './toml.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SENSITIVE_HEADER_RE = /authorization|api[-_]?key|token|secret|cookie|password|credential/i;
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -98,11 +99,11 @@ function validateHeaders(ctx, headers, path, { variant, inputIds } = {}) {
     if (value === '') {
       ctx.warn('empty_header_value', valuePath, `Header "${name}" is empty.`);
     }
-    if (/^authorization$/i.test(name) && /^bearer\s+\S/i.test(value) && !hasPlaceholder(value)) {
+    if (value !== '' && SENSITIVE_HEADER_RE.test(name) && !hasPlaceholder(value)) {
       ctx.warn(
         'literal_auth_header',
         valuePath,
-        'Authorization contains a literal credential; keep this file private or use an environment reference.',
+        `Header "${name}" contains a literal credential; keep this file private or use an environment reference.`,
       );
     }
     checkHeaderEnvSyntax(ctx, value, valuePath, name, { variant, inputIds });
@@ -110,25 +111,30 @@ function validateHeaders(ctx, headers, path, { variant, inputIds } = {}) {
   return names;
 }
 
+function stripSupportedTemplates(value, patterns) {
+  let rest = value;
+  for (const pattern of patterns) rest = rest.replace(pattern, '');
+  return rest;
+}
+
 function checkHeaderEnvSyntax(ctx, value, path, headerName, { variant, inputIds } = {}) {
   const id = ctx.client.id;
+  const unsupported = (patterns) => /\$\{|\$[A-Za-z_]|\{env:/.test(stripSupportedTemplates(value, patterns));
   if (id === 'cursor' || id === 'windsurf') {
-    if (/\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value)) {
+    if (unsupported([/\$\{env:[A-Za-z_][A-Za-z0-9_]*\}/g])) {
       ctx.warn(
         'env_syntax',
         path,
-        `${ctx.client.name} examples use \${env:NAME}; \${NAME} may not be expanded.`,
+        `${ctx.client.name} examples use \${env:NAME}; other placeholder forms may not be expanded.`,
         `Use \${env:${headerName === 'Authorization' ? 'MCP_TOKEN' : 'NAME'}} syntax.`,
       );
     }
   } else if (id === 'claude-code') {
-    if (/\$\{env:/.test(value)) {
-      ctx.warn('env_syntax', path, 'Claude Code uses ${NAME} or ${NAME:-default}, not ${env:NAME}.');
-    } else if (/\$[A-Za-z_][A-Za-z0-9_]*/.test(value) && !/\$\{[^}]+\}/.test(value)) {
-      ctx.warn('env_syntax', path, 'Claude Code JSON expands ${NAME}; bare $NAME is not the documented form.');
+    if (unsupported([/\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}/g])) {
+      ctx.warn('env_syntax', path, 'Claude Code uses ${NAME} or ${NAME:-default}, not ${env:NAME} or bare $NAME.');
     }
   } else if (id === 'opencode') {
-    if (/\$\{?[A-Za-z_]/.test(value)) {
+    if (/\$/.test(value) || unsupported([/\{env:[A-Za-z_][A-Za-z0-9_]*\}/g])) {
       ctx.warn(
         'env_syntax',
         path,
@@ -136,16 +142,25 @@ function checkHeaderEnvSyntax(ctx, value, path, headerName, { variant, inputIds 
       );
     }
   } else if (id === 'gemini') {
-    if (/\{env:[^}]+\}/.test(value) || /\$\{env:/.test(value)) {
+    if (unsupported([/\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/g])) {
       ctx.warn('env_syntax', path, 'Gemini CLI 0.74.1 expands $NAME and ${NAME}; ${env:NAME} may be sent literally.');
     }
   } else if (id === 'codex') {
-    if (/\$\{|\$[A-Za-z_]/.test(value)) {
+    if (/\$\{|\$[A-Za-z_]|\{env:/.test(value)) {
       ctx.warn(
         'env_syntax',
         path,
         'Codex does not interpolate environment variables inside http_headers values.',
         'Use env_http_headers or bearer_token_env_var instead.',
+      );
+    }
+  } else if (id === 'cline') {
+    if (/\$\{|\$[A-Za-z_]|\{env:/.test(value)) {
+      ctx.warn(
+        'env_syntax',
+        path,
+        'Cline docs show literal header values; template syntax may be sent literally.',
+        'Use a literal token in this private file or replace the placeholder before use.',
       );
     }
   } else if (id === 'vscode') {
@@ -159,8 +174,8 @@ function checkHeaderEnvSyntax(ctx, value, path, headerName, { variant, inputIds 
           'Use ${NAME} and provide the variable in the environment of the host running Copilot.',
         );
       }
-      if (/\$\{env:/.test(value)) {
-        ctx.warn('env_syntax', path, 'Portable Copilot configs use ${NAME}, not ${env:NAME}.');
+      if (unsupported([/\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}/g])) {
+        ctx.warn('env_syntax', path, 'Portable Copilot configs use ${NAME} or ${NAME:-default}, not shell-style $NAME / ${env:NAME}.');
       }
     } else {
       for (const ref of inputRefs) {
@@ -172,36 +187,58 @@ function checkHeaderEnvSyntax(ctx, value, path, headerName, { variant, inputIds 
           );
         }
       }
-      if (/\$\{(?!input:|env:)[A-Za-z_][A-Za-z0-9_]*(?::-?[^}]*)?\}/.test(value)) {
+      if (unsupported([/\$\{input:[^}]+\}|\$\{env:[A-Za-z_][A-Za-z0-9_]*\}/g])) {
         ctx.warn(
           'env_syntax',
           path,
-          'VS Code editor-managed config uses ${input:id}, not bare ${NAME} (that form is for portable Copilot configs).',
+          'VS Code editor-managed config uses ${input:id} or ${env:NAME}, not bare ${NAME} or $NAME.',
         );
       }
     }
   }
 }
 
-function validateUrl(ctx, value, path) {
-  if (typeof value !== 'string') {
-    ctx.error('invalid_url', path, 'URL must be a string.');
-    return null;
+function urlTemplatePattern(clientId, variant) {
+  if (clientId === 'cursor' || clientId === 'windsurf') {
+    return /\$\{env:[A-Za-z_][A-Za-z0-9_]*\}/g;
   }
-  if (value === '') {
-    ctx.error('invalid_url', path, 'URL is empty.');
-    return null;
+  if (clientId === 'claude-code') {
+    return /\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}/g;
   }
-  if (value !== value.trim()) {
-    ctx.error('url_whitespace', path, 'URL has leading or trailing whitespace.');
+  if (clientId === 'vscode') {
+    return variant === 'portable'
+      ? /\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}/g
+      : /\$\{(?:input:[^}]+|env:[A-Za-z_][A-Za-z0-9_]*)\}/g;
   }
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    ctx.error('invalid_url', path, `URL ${JSON.stringify(value)} is not a valid absolute URL.`);
-    return null;
+  if (clientId === 'opencode') {
+    return /\{env:[A-Za-z_][A-Za-z0-9_]*\}/g;
   }
+  if (clientId === 'gemini') {
+    return /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/g;
+  }
+  return null;
+}
+
+function isSupportedUrlTemplate(value, clientId, variant) {
+  if (value !== value.trim()) return false;
+  const pattern = urlTemplatePattern(clientId, variant);
+  if (!pattern || !pattern.test(value)) return false;
+  const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value);
+  return hasScheme || /^(?:\$\{|\$[A-Za-z_]|\{env:)/.test(value);
+}
+
+function templateProbeUrl(value, clientId, variant) {
+  const pattern = urlTemplatePattern(clientId, variant);
+  return value.replace(pattern, (match, offset, source) => {
+    const previous = offset > 0 ? source[offset - 1] : '';
+    const next = source[offset + match.length] || '';
+    if (previous === '[' && next === ']') return '::1';
+    if (previous === ':' || previous === ']' || /[0-9]/.test(previous)) return '1';
+    return 'a';
+  });
+}
+
+function validateParsedUrl(ctx, parsed, path) {
   if (parsed.username || parsed.password) {
     ctx.error('embedded_credentials', path, 'URL must not contain a username or password.');
   }
@@ -224,23 +261,76 @@ function validateUrl(ctx, value, path) {
       break;
     }
   }
+}
+
+function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
+  if (typeof value !== 'string') {
+    ctx.error('invalid_url', path, 'URL must be a string.');
+    return null;
+  }
+  if (value === '') {
+    ctx.error('invalid_url', path, 'URL is empty.');
+    return null;
+  }
+  if (value !== value.trim()) {
+    ctx.error('url_whitespace', path, 'URL has leading or trailing whitespace.');
+  }
+  if (isSupportedUrlTemplate(value, ctx.client.id, variant)) {
+    if (ctx.client.id === 'vscode' && variant !== 'portable') {
+      for (const match of value.matchAll(/\$\{input:([^}]+)\}/g)) {
+        const ref = match[1];
+        if (!inputIds || !inputIds.has(ref)) {
+          ctx.error(
+            'unknown_input_reference',
+            path,
+            `URL references \${input:${ref}} but no matching entry exists in top-level "inputs".`,
+          );
+        }
+      }
+    }
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value)) {
+      let parsed;
+      try {
+        parsed = new URL(templateProbeUrl(value, ctx.client.id, variant));
+      } catch {
+        ctx.error('invalid_url', path, 'URL template is not a valid absolute URL after substituting placeholders (value omitted to avoid echoing secrets).');
+        return null;
+      }
+      validateParsedUrl(ctx, parsed, path);
+    }
+    return null;
+  }
+  if (/\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{env:[^}]+\}/.test(value)) {
+    ctx.error('invalid_url', path, 'URL contains a placeholder that this client does not document (value omitted to avoid echoing secrets).');
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    ctx.error('invalid_url', path, 'URL is not a valid absolute URL (value omitted to avoid echoing secrets).');
+    return null;
+  }
+  validateParsedUrl(ctx, parsed, path);
   return parsed;
 }
 
 function registerServer(ctx, server) {
-  const parsed = validateUrl(ctx, server.url, server.urlPath);
+  const parsed = validateUrl(ctx, server.url, server.urlPath, { variant: server.variant, inputIds: server.inputIds });
+  const urlIsTemplate = parsed === null && typeof server.url === 'string' && isSupportedUrlTemplate(server.url, ctx.client.id, server.variant);
   const headerNames = validateHeaders(ctx, server.headers, server.headersPath, {
     variant: server.variant,
     inputIds: server.inputIds,
   });
   const normalized = {
     name: server.name,
-    url: typeof server.url === 'string' ? server.url : null,
+    url: parsed ? `${parsed.origin}${parsed.pathname}` : null,
     transport: 'streamable-http',
     variant: server.variant,
     disabled: Boolean(server.disabled),
     headers: headerNames,
   };
+  if (urlIsTemplate) normalized.urlHasPlaceholder = true;
   if (server.bearerTokenEnvVar) normalized.bearerTokenEnvVar = server.bearerTokenEnvVar;
   if (server.envHttpHeaders) normalized.envHttpHeaders = server.envHttpHeaders;
   if (parsed) normalized.host = parsed.host;
@@ -447,7 +537,7 @@ function validateCodex(root, ctx) {
           'invalid_env_var_name',
           displayPath(path, 'bearer_token_env_var'),
           'bearer_token_env_var must be an environment variable name, not a token value.',
-          'Example: bearer_token_env_var = "SEECH_MCP_TOKEN".',
+          'Example: bearer_token_env_var = "MCP_TOKEN".',
         );
       } else {
         bearerTokenEnvVar = entry.bearer_token_env_var;

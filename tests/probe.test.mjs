@@ -95,6 +95,88 @@ test('probe reports auth_required, auth_rejected and succeeds with the right hea
   }
 });
 
+test('probe omits query strings from reported URLs so URL-carried secrets do not leak', async () => {
+  const server = await startMockMcpServer();
+  try {
+    const result = await probeMcp({ url: `${server.url}?token=query-secret-12345` });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+    assert.equal(result.urlHadQuery, true);
+    assert.equal(result.url, server.url);
+    assert.equal(JSON.stringify(result).includes('query-secret-12345'), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('probe scrubs sent credentials echoed in server error bodies and fields', async () => {
+  const server = await startMockMcpServer();
+  const secret = 'echo-secret-12345';
+  try {
+    const result = await probeMcp({ url: `${server.base}/echo-auth`, headers: { Authorization: `Bearer ${secret}` } });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'auth_rejected');
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes(secret), false);
+    assert.equal(serialized.includes('echo-secret'), false);
+    assert.match(result.error.message, /<redacted>/);
+    assert.equal(serialized.includes('wrong-header'), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('probe scrubs echoed credentials in object keys, generic Bearer text and URL query error bodies', async () => {
+  const server = await startMockMcpServer();
+  try {
+    const secret = 'key-secret-12345';
+    const keyEcho = await probeMcp({ url: `${server.base}/echo-key`, headers: { Authorization: `Bearer ${secret}` } });
+    assert.equal(keyEcho.ok, true, JSON.stringify(keyEcho.error));
+    assert.equal(JSON.stringify(keyEcho).includes(secret), false);
+    assert.ok(Object.prototype.hasOwnProperty.call(keyEcho.initialize.serverInfo, '<redacted>'));
+
+    const querySecret = 'query-secret-12345';
+    const queryEcho = await probeMcp({ url: `${server.base}/echo-url?token=${querySecret}` });
+    assert.equal(queryEcho.ok, false);
+    assert.equal(queryEcho.error.httpStatus, 400);
+    assert.equal(queryEcho.urlHadQuery, true);
+    const querySerialized = JSON.stringify(queryEcho);
+    assert.equal(querySerialized.includes(querySecret), false);
+    assert.match(queryEcho.error.message, /<redacted>/);
+
+    const shortQuery = await probeMcp({ url: `${server.base}/echo-url?token=abc` });
+    assert.equal(shortQuery.ok, false);
+    assert.equal(JSON.stringify(shortQuery).includes('abc'), false);
+
+    const genericBearer = await probeMcp({
+      url: 'https://mcp.example.com/mcp',
+      fetchImpl: async () => new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        error: { code: -32000, message: 'upstream rejected Bearer unsent-secret-12345' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    assert.equal(genericBearer.ok, false);
+    assert.equal(genericBearer.error.code, 'jsonrpc_error');
+    assert.equal(JSON.stringify(genericBearer).includes('unsent-secret-12345'), false);
+    assert.match(genericBearer.error.message, /Bearer <redacted>/);
+  } finally {
+    await server.close();
+  }
+});
+
+test('redaction never changes fixed probe status codes', async () => {
+  const server = await startMockMcpServer({ authToken: 'expected-token' });
+  try {
+    const result = await probeMcp({ url: `${server.base}/auth`, headers: { Authorization: 'Bearer auth' } });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'auth_rejected');
+    assert.equal(result.error.stage, 'initialize');
+    assert.equal(result.error.hint, 'Check the token/header value and its expiry.');
+  } finally {
+    await server.close();
+  }
+});
+
 test('probe detects Cloudflare 401 gate and Cloudflare challenge pages separately', async () => {
   const server = await startMockMcpServer();
   try {
@@ -180,9 +262,65 @@ test('probe follows tools/list pagination and skips tools/list when capability i
     assert.equal(noTools.ok, true, JSON.stringify(noTools.error));
     assert.equal(noTools.toolsList.skipped, true);
     assert.equal(noTools.toolsList.summary, null);
+
+    const invalidAnnotations = await probeMcp({ url: `${server.base}/invalid-annotations` });
+    assert.equal(invalidAnnotations.ok, true, JSON.stringify(invalidAnnotations.error));
+    const badSummary = invalidAnnotations.toolsList.summary;
+    assert.equal(badSummary.total, 2);
+    assert.equal(badSummary.annotated, 0);
+    assert.equal(badSummary.missingAnnotations, 1);
+    assert.equal(badSummary.invalidAnnotations, 1);
+    assert.deepEqual(badSummary.readOnlyHint, { true: 0, false: 0, missing: 1, invalid: 1 });
+    assert.ok(badSummary.issues.some((issue) => issue.tool === 'bad_annotations' && /expected an object/.test(issue.message)));
+    assert.ok(badSummary.issues.some((issue) => issue.tool === 'no_annotations' && /is missing/.test(issue.message)));
   } finally {
     await server.close();
   }
+});
+
+test('probe marks truncated pagination and enforces tool/page limits', async () => {
+  const server = await startMockMcpServer();
+  try {
+    const endless = await probeMcp({ url: `${server.base}/endless-pages` });
+    assert.equal(endless.ok, true, JSON.stringify(endless.error));
+    assert.equal(endless.toolsList.pages, 20);
+    assert.equal(endless.toolsList.truncated, true);
+    assert.equal(endless.toolsList.summary.total, 0);
+
+    const many = await probeMcp({ url: `${server.base}/many-tools` });
+    assert.equal(many.ok, true, JSON.stringify(many.error));
+    assert.equal(many.toolsList.summary.total, 1000);
+    assert.equal(many.toolsList.truncated, true);
+
+    const normal = await probeMcp({ url: server.url });
+    assert.equal(normal.ok, true, JSON.stringify(normal.error));
+    assert.equal(normal.toolsList.truncated, false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('probe rejects duplicate/reserved headers and missing input with explicit errors', async () => {
+  await assert.rejects(() => probeMcp(), (error) => error instanceof ProbeInputError && /URL must be/.test(error.message));
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: null }),
+    (error) => error instanceof ProbeInputError && /headers must be/.test(error.message),
+  );
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer aaa', authorization: 'Bearer bbb' } }),
+    (error) => error instanceof ProbeInputError && /duplicates another header/.test(error.message),
+  );
+  for (const name of ['Accept', 'content-type', 'MCP-Session-Id', 'mcp-protocol-version']) {
+    await assert.rejects(
+      () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { [name]: 'value' } }),
+      (error) => error instanceof ProbeInputError && /managed by the probe/.test(error.message),
+      name,
+    );
+  }
+  assert.throws(
+    () => parseHeaderArg('Authorization: Bearer abc '),
+    (error) => error instanceof ProbeInputError && /leading or trailing whitespace/.test(error.message),
+  );
 });
 
 test('header parsing, URL validation and template resolution fail explicitly on bad input', () => {
@@ -191,6 +329,13 @@ test('header parsing, URL validation and template resolution fail explicitly on 
   assert.throws(() => parseHeaderArg('no-separator'), ProbeInputError);
   assert.throws(() => parseHeaderArg('Bad Name: x'), ProbeInputError);
   assert.throws(() => parseHeaderArg('X-Test: a\r\nb'), ProbeInputError);
+  try {
+    parseHeaderArg('Authorization Bearer super-secret-token');
+    assert.fail('expected malformed header to throw');
+  } catch (error) {
+    assert.ok(error instanceof ProbeInputError);
+    assert.equal(error.message.includes('super-secret-token'), false);
+  }
 
   assert.equal(validateProbeUrl('https://mcp.example.com/mcp').hostname, 'mcp.example.com');
   assert.equal(validateProbeUrl('http://127.0.0.1:1234/mcp').hostname, '127.0.0.1');
@@ -198,6 +343,13 @@ test('header parsing, URL validation and template resolution fail explicitly on 
   assert.throws(() => validateProbeUrl(' https://mcp.example.com/mcp'), ProbeInputError);
   assert.throws(() => validateProbeUrl('https://user:pass@example.com/mcp'), ProbeInputError);
   assert.throws(() => validateProbeUrl('not-a-url'), ProbeInputError);
+  try {
+    validateProbeUrl('ht!tp://super-secret-url-token');
+    assert.fail('expected malformed URL to throw');
+  } catch (error) {
+    assert.ok(error instanceof ProbeInputError);
+    assert.equal(error.message.includes('super-secret-url-token'), false);
+  }
 
   const env = { TOKEN: 'abc', EMPTY: '' };
   assert.equal(resolveTemplate('Bearer ${env:TOKEN}', env), 'Bearer abc');
@@ -205,13 +357,66 @@ test('header parsing, URL validation and template resolution fail explicitly on 
   assert.equal(resolveTemplate('Bearer ${TOKEN}', env), 'Bearer abc');
   assert.equal(resolveTemplate('Bearer $TOKEN', env), 'Bearer abc');
   assert.equal(resolveTemplate('Bearer ${MISSING:-fallback}', env), 'Bearer fallback');
+  assert.equal(resolveTemplate('Bearer ${TOKEN}', { TOKEN: 'abc$OTHER', OTHER: 'expanded' }), 'Bearer abc$OTHER');
+  assert.equal(resolveTemplate('Bearer ${TOKEN}', { TOKEN: 'abc${OTHER}', OTHER: 'expanded' }), 'Bearer abc${OTHER}');
+  assert.equal(resolveTemplate('Bearer ${MISSING:-$OTHER}', { OTHER: 'expanded' }), 'Bearer $OTHER');
   assert.throws(() => resolveTemplate('Bearer ${MISSING}', env), ProbeInputError);
   assert.throws(() => resolveTemplate('Bearer ${input:tok}', env), ProbeInputError);
   assert.throws(() => resolveTemplate('Bearer <YOUR_TOKEN>', env), ProbeInputError);
 });
 
+test('template resolution follows client syntax and never re-expands inserted values', () => {
+  const env = { TOKEN: 'expanded', OTHER: 'do-not-expand' };
+  const load = (client, content, fileName, envOverride = env) => (
+    loadProbeTargetFromConfig({ client, content, fileName, env: envOverride })
+  );
+  const cursorWrong = load('cursor', JSON.stringify({
+    mcpServers: { x: { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${TOKEN}' } } },
+  }), 'mcp.json');
+  assert.equal(cursorWrong.headers.Authorization, 'Bearer ${TOKEN}');
+  const cursorRight = load('cursor', JSON.stringify({
+    mcpServers: { x: { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } },
+  }), 'mcp.json');
+  assert.equal(cursorRight.headers.Authorization, 'Bearer expanded');
+
+  const codex = load('codex', `[mcp_servers.x]\nurl = "https://example.com/mcp"\nhttp_headers = { Authorization = "Bearer ${'${TOKEN}'}" }\n`, 'config.toml');
+  assert.equal(codex.headers.Authorization, 'Bearer ${TOKEN}');
+
+  const claudeWrong = load('claude-code', JSON.stringify({
+    mcpServers: { x: { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } },
+  }), 'claude.json');
+  assert.equal(claudeWrong.headers.Authorization, 'Bearer ${env:TOKEN}');
+  const claudeRight = load('claude-code', JSON.stringify({
+    mcpServers: { x: { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: 'Bearer ${TOKEN}' } } },
+  }), 'claude.json');
+  assert.equal(claudeRight.headers.Authorization, 'Bearer expanded');
+
+  const opencodeWrong = load('opencode', JSON.stringify({
+    mcp: { servers: { x: { type: 'remote', url: 'https://example.com/mcp', oauth: false, headers: { Authorization: 'Bearer $TOKEN' } } } },
+  }), 'opencode.json');
+  assert.equal(opencodeWrong.headers.Authorization, 'Bearer $TOKEN');
+  const opencodeRight = load('opencode', JSON.stringify({
+    mcp: { servers: { x: { type: 'remote', url: 'https://example.com/mcp', oauth: false, headers: { Authorization: 'Bearer {env:TOKEN}' } } } },
+  }), 'opencode.json');
+  assert.equal(opencodeRight.headers.Authorization, 'Bearer expanded');
+
+  const geminiRight = load('gemini', JSON.stringify({
+    mcpServers: { x: { httpUrl: 'https://example.com/mcp', headers: { Authorization: 'Bearer $TOKEN' } } },
+  }), 'settings.json');
+  assert.equal(geminiRight.headers.Authorization, 'Bearer expanded');
+
+  const vscodeDefault = load('vscode', JSON.stringify({
+    inputs: [
+      { type: 'promptString', id: 'endpoint', default: 'https://example.com/mcp' },
+      { type: 'promptString', id: 'token', default: 'Bearer token$OTHER', password: true },
+    ],
+    servers: { x: { type: 'http', url: '${input:endpoint}', headers: { Authorization: '${input:token}' } } },
+  }), 'vscode.mcp.json');
+  assert.equal(vscodeDefault.headers.Authorization, 'Bearer token$OTHER');
+});
+
 test('loadProbeTargetFromConfig resolves every shipped template and rejects placeholders/missing env', () => {
-  const env = { SEECH_MCP_TOKEN: 'token-value' };
+  const env = { MCP_TOKEN: 'token-value' };
   for (const client of CLIENTS) {
     const content = fs.readFileSync(path.join(REPO_ROOT, client.exampleFile), 'utf8');
     if (client.id === 'vscode' || client.id === 'cline') {
@@ -223,14 +428,14 @@ test('loadProbeTargetFromConfig resolves every shipped template and rejects plac
       continue;
     }
     const target = loadProbeTargetFromConfig({ client: client.id, content, fileName: client.exampleFile, env });
-    assert.equal(target.url, 'https://useseech.com/mcp', client.id);
+    assert.equal(target.url, 'https://mcp.example.com/mcp', client.id);
     assert.equal(target.headers.Authorization, 'Bearer token-value', client.id);
     assert.equal(target.validation.valid, true, client.id);
   }
   const cursor = fs.readFileSync(path.join(REPO_ROOT, 'configs/cursor.mcp.json'), 'utf8');
   assert.throws(
     () => loadProbeTargetFromConfig({ client: 'cursor', content: cursor, env: {} }),
-    (error) => error instanceof ProbeInputError && /SEECH_MCP_TOKEN is not set/.test(error.message),
+    (error) => error instanceof ProbeInputError && /MCP_TOKEN is not set/.test(error.message),
   );
 });
 
@@ -258,4 +463,40 @@ test('loadProbeTargetFromConfig selects a named server and surfaces validation e
     () => loadProbeTargetFromConfig({ client: 'claude-code', content: invalid, env }),
     (error) => error instanceof ConfigProbeError && error.validation.errors.some((item) => item.code === 'missing_type'),
   );
+  const disabled = JSON.stringify({
+    mcp: { servers: { one: { type: 'remote', url: 'https://one.example/mcp', disabled: true } } },
+  });
+  assert.throws(
+    () => loadProbeTargetFromConfig({ client: 'opencode', content: disabled, env }),
+    (error) => error instanceof ProbeInputError && /disabled/.test(error.message),
+  );
+  const helper = JSON.stringify({
+    mcpServers: { one: { type: 'http', url: 'https://one.example/mcp', headersHelper: 'cmd /c helper' } },
+  });
+  assert.throws(
+    () => loadProbeTargetFromConfig({ client: 'claude-code', content: helper, env }),
+    (error) => error instanceof ProbeInputError && /header helper/.test(error.message),
+  );
+  const protoConfig = '{"mcpServers":{"one":{"type":"http","url":"https://one.example/mcp","headers":{"__proto__":"value"}}}}';
+  const protoTarget = loadProbeTargetFromConfig({ client: 'claude-code', content: protoConfig, env });
+  assert.equal(Object.getPrototypeOf(protoTarget.headers), null);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoTarget.headers, '__proto__'), true);
+  assert.equal(protoTarget.headers.__proto__, 'value');
+  assert.equal(Object.prototype.value, undefined);
+  const vscodeDefaults = JSON.stringify({
+    inputs: [
+      { type: 'promptString', id: 'endpoint', default: 'https://default.example/mcp' },
+      { type: 'promptString', id: 'token', default: 'Bearer default-token' },
+    ],
+    servers: {
+      one: {
+        type: 'http',
+        url: '${input:endpoint}',
+        headers: { Authorization: '${input:token}' },
+      },
+    },
+  });
+  const vscodeTarget = loadProbeTargetFromConfig({ client: 'vscode', content: vscodeDefaults, env });
+  assert.equal(vscodeTarget.url, 'https://default.example/mcp');
+  assert.equal(vscodeTarget.headers.Authorization, 'Bearer default-token');
 });

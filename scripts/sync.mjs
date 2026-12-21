@@ -10,10 +10,14 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const checkOnly = process.argv.includes('--check');
 const problems = [];
 
+function normalizeEol(text) {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 function syncFile(relativePath, expected) {
   const fullPath = path.join(REPO_ROOT, relativePath);
   const current = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : null;
-  if (current === expected) return;
+  if (current !== null && normalizeEol(current) === normalizeEol(expected)) return;
   if (checkOnly) {
     problems.push(`${relativePath} is out of sync`);
   } else {
@@ -46,11 +50,11 @@ if (!fs.existsSync(readmePath)) {
   let updated = original;
   updated = replaceBlock(updated, '<!-- MATRIX:START -->', '<!-- MATRIX:END -->', renderMatrixTable(), 'matrix');
   updated = replaceBlock(updated, '<!-- CLIENTS:START -->', '<!-- CLIENTS:END -->', renderClientDetails(), 'client details');
-  if (updated !== original) {
+  if (normalizeEol(updated) !== normalizeEol(original)) {
     if (checkOnly) {
       problems.push('README.md generated blocks are out of sync');
     } else {
-      fs.writeFileSync(readmePath, updated, 'utf8');
+      fs.writeFileSync(readmePath, normalizeEol(updated), 'utf8');
       process.stdout.write('updated README.md\n');
     }
   }

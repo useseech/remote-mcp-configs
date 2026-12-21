@@ -18,8 +18,12 @@ import { validateConfig } from '../src/validate.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function normalizeEol(text) {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 function read(relativePath) {
-  return fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf8');
+  return normalizeEol(fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf8'));
 }
 
 function readBlock(source, startMarker, endMarker) {
@@ -45,7 +49,7 @@ test('README matrix, client details, and template files are generated from the s
   for (const client of CLIENTS) {
     const expected = generateConfig(exampleOptions(client.id));
     const actual = read(client.exampleFile);
-    assert.equal(actual, expected, `${client.exampleFile} drifted from generateConfig`);
+    assert.equal(actual, normalizeEol(expected), `${client.exampleFile} drifted from generateConfig`);
     const result = validateConfig({ client: client.id, content: actual, fileName: client.exampleFile });
     assert.equal(result.valid, true, `${client.id} template invalid: ${JSON.stringify(result.errors)}`);
     assert.equal(result.servers[0].url, EXAMPLE_URL);
@@ -96,21 +100,39 @@ test('docs cover the advertised real bugs and sources', () => {
     assert.ok(readme.includes(client.docsUrl), `README missing docs URL for ${client.id}`);
     assert.match(client.docsUrl, /^https:\/\//);
   }
-  assert.ok(readme.includes('https://useseech.com/mcp'));
+  assert.ok(readme.includes(EXAMPLE_URL));
   assert.ok(readme.includes('docs/BUGS.md'));
   assert.ok(readme.includes('docs/TESTED.md'));
+  assert.equal((readme.match(/seech/gi) || []).length, 1, 'README should mention Seech only in the footer attribution');
+  assert.match(readme.trim().split('\n').at(-1), /^Maintained by Seech — live ADR registry for coding agents over read-only MCP\.$/);
 });
 
-test('repository contains no real Seech token pattern', () => {
-  const files = [
-    'README.md',
-    'CONTRIBUTING.md',
-    'docs/BUGS.md',
-    'docs/TESTED.md',
-    ...CLIENTS.map((client) => client.exampleFile),
+function walkFiles(dir, relative = '') {
+  const files = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'node_modules') continue;
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...walkFiles(full, rel));
+    else files.push(rel);
+  }
+  return files;
+}
+
+test('repository contains no local profile paths or credential patterns', () => {
+  const patterns = [
+    ['real Seech token', new RegExp('seech_mcp_' + '[A-Za-z0-9_-]{43}')],
+    ['GitHub token', /ghp_[A-Za-z0-9]{20,}/],
+    ['OpenAI-style key', /sk-[A-Za-z0-9]{20,}/],
+    ['AWS access key', /AKIA[0-9A-Z]{16}/],
+    ['private key block', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
+    ['local Windows profile path', /C:\\Users\\[^\s"']+/i],
+    ['local Unix home path', /\/(?:Users|home)\/[A-Za-z0-9._-]+\//],
   ];
-  for (const file of files) {
+  for (const file of walkFiles(REPO_ROOT)) {
     const content = read(file);
-    assert.equal(/seech_mcp_[A-Za-z0-9_-]{43}/.test(content), false, `${file} looks like it contains a real token`);
+    for (const [label, pattern] of patterns) {
+      assert.equal(pattern.test(content), false, `${file} looks like it contains a ${label}`);
+    }
   }
 });

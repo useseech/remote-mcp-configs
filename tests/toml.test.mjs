@@ -51,6 +51,17 @@ test('parseToml rejects duplicate keys and tables', () => {
   );
 });
 
+test('parseToml defines __proto__ keys as own data properties without polluting prototypes', () => {
+  const value = parseToml('["__proto__"]\npolluted = true\n[nested.__proto__]\nx = 1\n');
+  assert.equal(Object.getPrototypeOf(value), Object.prototype);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(Object.prototype.x, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(value, '__proto__'), true);
+  assert.equal(value.__proto__.polluted, true);
+  assert.equal(value.nested.__proto__.x, 1);
+  assert.equal(Object.getPrototypeOf(value.nested), Object.prototype);
+});
+
 test('parseToml rejects malformed input cleanly', () => {
   assert.deepEqual(parseToml(''), {});
   assert.deepEqual(parseToml('# only a comment\n'), {});
@@ -60,4 +71,8 @@ test('parseToml rejects malformed input cleanly', () => {
   assert.throws(() => parseToml('[[mcp_servers]]\n'), (error) => error.code === 'unsupported_syntax');
   assert.throws(() => parseToml('[mcp_servers.seech]\nurl = "x" junk\n'), (error) => error.code === 'parse_error');
   assert.throws(() => parseToml('x = { a = 1, }'), (error) => error.code === 'parse_error');
+  assert.throws(
+    () => parseToml('secret = bare-super-secret-value\n'),
+    (error) => error.code === 'parse_error' && !error.message.includes('bare-super-secret-value'),
+  );
 });

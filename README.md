@@ -1,29 +1,105 @@
 # remote-mcp-configs
 
-Remote Streamable HTTP MCP configs for 8 clients, with a zero-dependency validator, a live MCP probe, and an honest tested-vs-docs status table.
+Validated Streamable HTTP MCP configuration examples for 8 clients, with a zero-dependency validator and a live MCP probe. Requires Node.js 20 or newer.
 
-Maintained by [Seech](https://useseech.com). The templates in [`configs/`](configs) use Seech's read-only MCP endpoint as a working example, but the validator and probe work with any Streamable HTTP MCP server.
+## Quick start
 
-## What is in this repo
+```bash
+cd remote-mcp-configs
 
-- **Matrix** of the exact config shape each client expects: file location, wrapper key, URL field, transport type, header auth, and the trap that usually breaks copy-paste.
-- **Templates** in [`configs/`](configs), generated from one source of truth and validated in CI.
-- **Validator**: `mcp-matrix validate` catches wrong URL fields (`url` vs `httpUrl` vs `serverUrl`), missing transport types, legacy V1 shapes, duplicate JSON keys, bad headers, missing VS Code inputs, and invalid TOML.
-- **Live probe**: `mcp-matrix probe` performs a real MCP `initialize` → `notifications/initialized` → `tools/list` over Streamable HTTP, accepts JSON or SSE replies, reports auth failures cleanly, detects Cloudflare challenge pages, and counts `ToolAnnotations` without dropping explicit `false` values.
-- **Bug notes**: [`docs/BUGS.md`](docs/BUGS.md) documents the schema drifts and shell/proxy failures reproduced here.
-- **Test log**: [`docs/TESTED.md`](docs/TESTED.md) records exactly which clients were run on this machine and which are docs-only.
+# Run the full contract suite and template validation
+npm run check
+node bin/mcp-matrix.mjs validate --all
 
-## Status honesty
+# Inspect the client matrix
+node bin/mcp-matrix.mjs matrix
 
-We do **not** claim all 8 clients were manually tested. The status column separates two categories (live mode is shown in parentheses):
+# Validate one file
+node bin/mcp-matrix.mjs validate --client gemini configs/gemini.settings.json
 
-- **Tested live (handshake, vX)** — we ran the client's own CLI on 2026-12-21, the client reported the server as connected, and a local Streamable HTTP MCP server received `initialize`, `notifications/initialized`, `tools/list`, and the configured auth header.
-- **Tested live (config, vX)** — we ran the client's own CLI on 2026-12-21 to write or read the config file. The protocol handshake was **not** exercised.
-- **Per official docs — PR welcome** — the schema was checked against the linked official documentation only. It was not run in our environment.
+# Generate a config for another endpoint or token variable
+node bin/mcp-matrix.mjs generate --client claude-code \
+  --url https://mcp.example.com/mcp --token-env MCP_TOKEN
+```
 
-If you run a docs-only client, please open a PR with the client version, OS/shell, exact command, observed output, and update [`src/clients.mjs`](src/clients.mjs) plus [`docs/TESTED.md`](docs/TESTED.md). `npm test` checks that the README table stays in sync with that data.
+Exit codes: `0` success, `1` invalid config or failed probe, `2` usage or I/O error.
 
-## Matrix
+## Key matrix
+
+The fields below are the ones clients actually read. Wrong keys are usually ignored silently instead of producing an error.
+
+| Client | Wrapper key | HTTP URL key | Transport | Auth reference |
+| --- | --- | --- | --- | --- |
+| Cursor / Grok Build | `mcpServers` (or `mcp.servers` from CLI `--add-mcp`) | `url` | optional `type: "http"` | `${env:NAME}` |
+| Claude Code | `mcpServers` | `url` | `type: "http"` (or `"streamable-http"`) | `${NAME}` / `${NAME:-default}` |
+| Codex | `[mcp_servers.<name>]` | `url` | native Streamable HTTP | `bearer_token_env_var = "NAME"` |
+| VS Code editor | `servers` (+ `inputs`) | `url` | `type: "http"` | `${input:id}` |
+| VS Code portable | `mcpServers` | `url` | `type: "http"` | `${NAME}` |
+| Windsurf / Devin | `mcpServers` | `serverUrl` (or `url`) | no `type` field | `${env:NAME}` |
+| Cline | `mcpServers` | `url` | `type: "streamableHttp"` (or nested `transport`) | literal token / placeholder |
+| OpenCode V2 | `mcp.servers` | `url` | `type: "remote"` | `{env:NAME}` with `oauth: false` |
+| Gemini CLI | `mcpServers` | `httpUrl` (or `url` + `type: "http"`) | native Streamable HTTP | `$NAME` / `${NAME}` |
+
+`serverUrl` is not universal: it is used by Windsurf/Devin, while Cursor and Claude Code expect `url`. `httpUrl` is the documented Gemini field; Gemini CLI 0.74.1 also writes `url` with `type: "http"`. Cline uses camelCase `streamableHttp`; Roo Code uses `streamable-http`.
+
+## Generated template configs
+
+The files in [`configs/`](configs) are generated from one source of truth in `src/clients.mjs` and point at `https://mcp.example.com/mcp` with placeholder credentials (`MCP_TOKEN` environment references or `<YOUR_MCP_TOKEN>`). Replace the URL and token with your own values. Never commit a real token.
+
+Regenerate templates and README blocks after changing `src/clients.mjs` or `src/generate.mjs`:
+
+```bash
+node scripts/sync.mjs
+node scripts/sync.mjs --check
+npm run check
+```
+
+Cline's official MCP page documents literal header values, so its template uses the explicit placeholder `<YOUR_MCP_TOKEN>`. Keep `cline_mcp_settings.json` private after replacing it.
+
+## Validator
+
+`mcp-matrix validate` checks every supported client schema and reports machine-readable JSON with `--json`.
+
+It catches:
+
+- wrong URL fields (`url` vs `httpUrl` vs `serverUrl`);
+- missing or wrong transport types (`http`, `streamableHttp`, `remote`, SSE);
+- legacy V1 config shapes and fields such as `enabled` in OpenCode V2;
+- duplicate JSON keys, including duplicate server names and header names that differ only by case;
+- invalid headers, CR/LF injection, leading/trailing whitespace, and literal credentials;
+- missing VS Code `inputs` entries and `${input:id}` references;
+- malformed JSON/JSONC/TOML and unsafe URLs (embedded credentials, non-HTTPS remote URLs, credential-looking query strings).
+
+Client-documented URL templates such as `${env:NAME}`, `${input:id}`, `{env:NAME}`, `${NAME}`, and `$NAME` are accepted and marked with `urlHasPlaceholder: true` instead of being rejected as invalid URLs. Static parts of a template are still checked for HTTPS, embedded credentials, and credential-looking query parameters.
+
+## Live probe
+
+Probe a running endpoint directly, or load a server from a config file. Config templates are resolved using the syntax of the client named in the config; environment placeholders are read from the process environment and are never re-expanded.
+
+```bash
+node bin/mcp-matrix.mjs probe --url https://mcp.example.com/mcp
+node bin/mcp-matrix.mjs probe --url https://mcp.example.com/mcp \
+  --header "Authorization: Bearer $MCP_TOKEN" --json
+node bin/mcp-matrix.mjs probe --client codex --file configs/codex.config.toml
+```
+
+On Windows PowerShell, set the variable first:
+
+```powershell
+$env:MCP_TOKEN = 'replace-with-your-token'
+node bin/mcp-matrix.mjs probe --client gemini --file configs/gemini.settings.json
+```
+
+The probe performs a real MCP handshake (`initialize` → `notifications/initialized` → `tools/list`), accepts JSON or SSE replies, follows pagination up to 20 pages / 1000 tools (`toolsList.truncated` marks partial results), and reports:
+
+- `initialize` negotiation, server info, session header, and capabilities;
+- `notifications/initialized` status;
+- per-field `ToolAnnotations` counts as `true`, `false`, `missing`, and `invalid`;
+- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `rate_limited`, `server_error`, `timeout`, `network_error`, and `invalid_mcp_response`.
+
+It sends `Accept: application/json, text/event-stream` on every POST and carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests. It rejects duplicate headers and refuses to let `--header` override the protocol headers it manages. Header values are never printed; server error bodies, JSON-RPC error messages, server-provided object keys, and credential-looking URL query values are scrubbed before output. Reported URLs omit query strings and set `urlHadQuery`.
+
+## Client matrix and details
 
 <!-- MATRIX:START -->
 | Client | Config file & key | Streamable HTTP fields | Token reference | Status | Common trap |
@@ -33,56 +109,12 @@ If you run a docs-only client, please open a PR with the client version, OS/shel
 | **Codex** (`codex`) | `config.toml` → `[mcp_servers.<name>]` | `url` + `bearer_token_env_var` or `http_headers` / `env_http_headers` | `bearer_token_env_var = "NAME"` | Tested live (config, v0.179.0) | `bearer_token_env_var` takes a variable name, not the token; `${...}` is not interpolated in `http_headers` |
 | **VS Code** (`vscode`) | `.vscode/mcp.json` → `servers`; portable Copilot `.mcp.json` → `mcpServers` | `type: "http"` + `url` + `headers` | `${input:id}` with `inputs` (editor); `${NAME}` (portable) | Per official docs — PR welcome | Two separate schemas and variable syntaxes; `servers` and `mcpServers` do not mix |
 | **Windsurf / Devin** (`windsurf`) | `mcp_config.json` → `mcpServers` | `<name>.serverUrl` (docs also accept `url`) + `headers` | `${env:NAME}` | Per official docs — PR welcome | `httpUrl` is ignored; Cortex-managed config moved to `~/.config/devin` / `%AppData%/devin` |
-| **Cline** (`cline`) | `cline_mcp_settings.json` → `mcpServers` | `type: "streamableHttp"` + `url` + `headers`; CLI 3.0.77 also writes nested `transport` | literal header in docs; template uses `<YOUR_SEECH_MCP_TOKEN>` | Tested live (config, v3.0.77) | Omitted `type` defaults to legacy SSE; docs are flat while CLI 3.0.77 writes nested `transport` |
+| **Cline** (`cline`) | `cline_mcp_settings.json` → `mcpServers` | `type: "streamableHttp"` + `url` + `headers`; CLI 3.0.77 also writes nested `transport` | literal header in docs; template uses `<YOUR_MCP_TOKEN>` | Tested live (config, v3.0.77) | Omitted `type` defaults to legacy SSE; docs are flat while CLI 3.0.77 writes nested `transport` |
 | **OpenCode** (`opencode`) | `opencode.json(c)` → `mcp.servers` (V2) | `type: "remote"` + `url` + `headers` + `oauth: false` for static headers | `{env:NAME}` | Tested live (handshake, v2.6.4) | V1 `mcp.<name>` and `mcpServers` are ignored by V2; `enabled` is not a field, use `disabled` |
 | **Gemini CLI** (`gemini`) | `settings.json` → `mcpServers` | `<name>.httpUrl` + `headers`; CLI 0.74.1 also accepts `url` + `type: "http"` | `$NAME` / `${NAME}` in header values (verified on 0.74.1) | Tested live (handshake, v0.74.1) | Bare `url` means legacy SSE; docs say `httpUrl` while CLI 0.74.1 writes `url` + `type: "http"`; avoid `_` in server names |
 <!-- MATRIX:END -->
 
-## Quick start
-
-Node.js 20 or newer is required. There are no runtime dependencies.
-
-```bash
-git clone https://github.com/useseech/remote-mcp-configs.git
-cd remote-mcp-configs
-
-node bin/mcp-matrix.mjs matrix
-node bin/mcp-matrix.mjs validate --all
-node bin/mcp-matrix.mjs validate --client gemini configs/gemini.settings.json
-node bin/mcp-matrix.mjs generate --client claude-code --url https://useseech.com/mcp --token-env SEECH_MCP_TOKEN
-npm test
-```
-
-On Windows PowerShell, set the token for a template config like this (never commit it):
-
-```powershell
-$env:SEECH_MCP_TOKEN = 'replace-with-your-token'
-node bin/mcp-matrix.mjs probe --client gemini --file configs/gemini.settings.json
-```
-
-On Bash/Zsh:
-
-```bash
-export SEECH_MCP_TOKEN='replace-with-your-token'
-node bin/mcp-matrix.mjs probe --client opencode --file configs/opencode.opencode.jsonc
-```
-
-`validate --all` validates every shipped template. `validate <file>` auto-detects the client from the file name/content when possible; pass `--client <id>` when a file name is ambiguous such as `.mcp.json`.
-
-Exit codes: `0` success, `1` invalid config or failed probe, `2` usage or I/O error.
-
-## Template configs
-
-The generated files in [`configs/`](configs) all point at `https://useseech.com/mcp` and use the `SEECH_MCP_TOKEN` placeholder or env reference. Regenerate them and the README blocks after changing `src/clients.mjs` or `src/generate.mjs`:
-
-```bash
-node scripts/sync.mjs
-node scripts/sync.mjs --check
-```
-
-Cline's official MCP page shows literal header values, so its template uses the explicit placeholder `<YOUR_SEECH_MCP_TOKEN>` instead of claiming an env syntax that is not documented there. Keep `cline_mcp_settings.json` private after replacing it.
-
-## Client details
+### Per-client details
 
 <!-- CLIENTS:START -->
 ### Cursor / Grok Build (`cursor`)
@@ -138,7 +170,7 @@ Cline's official MCP page shows literal header values, so its template uses the 
 - Status: **Tested live (handshake, v2.6.4)**
 - Live check (2026-12-21): `opencode mcp add` wrote V2 `mcp.servers`; `opencode mcp list` printed `✓ probe  connected`; the mock server received `initialize`, `notifications/initialized`, `tools/list` and the Authorization header.
 - Official docs: https://opencode.ai/docs/mcp-servers/
-- Config file(s): `opencode.json / opencode.jsonc (project)`, `global config via `opencode mcp add --global``
+- Config file(s): `opencode.json / opencode.jsonc (project)`, `global config via opencode mcp add --global`
 - Template: [`configs/opencode.opencode.jsonc`](configs/opencode.opencode.jsonc)
 
 ### Gemini CLI (`gemini`)
@@ -151,96 +183,22 @@ Cline's official MCP page shows literal header values, so its template uses the 
 
 <!-- CLIENTS:END -->
 
-## Live probe
+## Known client differences
 
-Probe a running endpoint directly:
+See [`docs/BUGS.md`](docs/BUGS.md) for reproduced schema traps and failure modes, including wrong URL fields, missing transport types, Cline's nested `transport` shape, OpenCode V2 `mcp.servers`, VS Code's two schemas, Windows PowerShell quoting, Cloudflare Bot Fight Mode, and `ToolAnnotations` caveats.
 
-```bash
-node bin/mcp-matrix.mjs probe --url https://useseech.com/mcp
-node bin/mcp-matrix.mjs probe --url https://useseech.com/mcp \
-  --header "Authorization: Bearer $SEECH_MCP_TOKEN" --json
-```
+## Test evidence
 
-Or probe from a config file (env placeholders are resolved from the process environment):
-
-```bash
-node bin/mcp-matrix.mjs probe --client codex --file configs/codex.config.toml
-```
-
-The probe sends `Accept: application/json, text/event-stream` on every POST, carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests, and prints no header values or tokens.
-
-What it reports:
-
-- `initialize` negotiation, server info, session header, and capabilities;
-- `notifications/initialized` status;
-- `tools/list` (with pagination) and per-field `ToolAnnotations` counts: `true`, `false`, `missing`, `invalid`;
-- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `rate_limited`, `server_error`, `timeout`, `network_error`, and `invalid_mcp_response`.
-
-Example against the Seech endpoint without a token (raw run on 2026-12-21; exit code 1):
-
-```text
-FAIL https://useseech.com/mcp
-  error [auth_required] at initialize: HTTP 401: authentication required (bearer token required)
-  httpStatus: 401
-  www-authenticate: Bearer realm="Seech MCP"
-  hint: Pass the token with --header "Authorization: Bearer ..." or probe from a config with the env variable set.
-  cloudflare: detected=true challenge=false
-```
-
-A `401` here is the expected auth gate, not a broken config. A Cloudflare HTML challenge page is different: it is classified as `cloudflare_challenge` with a hint to fix Bot Fight Mode or WAF rules.
-
-## Real bugs and gotchas
-
-Full evidence and sources are in [`docs/BUGS.md`](docs/BUGS.md). The short version:
-
-1. **URL field names are not portable.** Gemini CLI's Streamable HTTP field is `httpUrl` (docs) and bare `url` means legacy SSE; Windsurf/Devin examples use `serverUrl`; other clients use `url`. A silent wrong key usually means the server simply never appears.
-2. **Claude Code needs `"type": "http"`.** A `url` entry without `type` is read as stdio and skipped. `--header` is variadic, so name and URL must come before `--header` on the CLI.
-3. **Cline defaults missing `type` to legacy SSE.** Set `"type": "streamableHttp"` (camelCase). The 3.0.77 CLI writes nested `transport` while official docs show flat entries; both are accepted by the CLI, and the validator accepts both.
-4. **OpenCode V2 is `mcp.servers`.** V1 `mcp.<name>`, `mcpServers`, and `enabled` are ignored. Use `"type": "remote"` and `"oauth": false` when authenticating with static headers.
-5. **VS Code has two schemas.** Editor-managed `.vscode/mcp.json` uses `servers` with `${input:id}` and top-level `inputs`; portable Copilot `.mcp.json` uses `mcpServers` with `${NAME}`.
-6. **Gemini CLI docs and CLI differ.** Docs show `httpUrl`; CLI 0.74.1 `mcp add --transport http` writes `url` + `type: "http"`. Both were accepted by the tested CLI. Avoid `_` in Gemini server names.
-7. **Cursor docs and `--add-mcp` differ in 3.35.4.** The docs describe `.cursor/mcp.json` with `mcpServers`, while `cursor --add-mcp` wrote `mcp.servers` into `User/settings.json` in an isolated profile. The validator accepts both; the template uses the documented `mcpServers` form.
-8. **Windows PowerShell 5.1 strips double quotes from single-quoted JSON arguments** before passing them to native executables. `cursor --add-mcp '{"name":"..."}'`, `code --add-mcp`, and `claude mcp add-json` can receive broken JSON. Use PowerShell 7, escape the quotes with `\"`, or use the client's own flags. Windows PowerShell 5.1 also aliases `curl` to `Invoke-WebRequest`; use `curl.exe` or `Invoke-RestMethod`.
-9. **Cloudflare Bot Fight Mode challenges non-browser MCP clients.** Cloudflare's docs state Bot Fight Mode protects the whole domain, cannot be skipped with WAF custom rules, and may challenge API/mobile traffic. Disable it for an MCP hostname or use Super Bot Fight Mode with a skip rule for `/mcp` and `/.well-known/oauth-*`.
-10. **`ToolAnnotations` are hints, not permissions.** The probe counts explicit `false` values separately from missing fields because serializers with `omitempty` can drop `false`. Codex's `writes` approval mode relies on the server's `readOnlyHint` claim, and upstream issue [openai/codex#68412](https://github.com/openai/codex/issues/68412) reports self-asserted `readOnlyHint: true` bypassing approval under some policies. Do not use annotations as a security boundary; use server allowlists/denylists and approval modes.
-
-## Example: Seech remote MCP
-
-Seech is the maintainer of this repository and runs a read-only team decision registry over remote MCP at `https://useseech.com/mcp`. That endpoint is used as the template example:
-
-```bash
-export SEECH_MCP_TOKEN='...'
-node bin/mcp-matrix.mjs generate --client codex --url https://useseech.com/mcp --token-env SEECH_MCP_TOKEN
-node bin/mcp-matrix.mjs probe --client claude-code --file configs/claude-code.mcp.json
-```
-
-Nothing in the validator or probe is Seech-specific: pass any `https://` Streamable HTTP endpoint to `generate` or `probe`. See [useseech.com](https://useseech.com) for the product itself.
-
-## Sources
-
-Official configuration docs checked on 2026-12-21:
-
-- Cursor / Grok Build MCP: <https://cursor.com/docs/context/mcp>
-- Claude Code MCP: <https://code.claude.com/docs/en/mcp>
-- OpenAI Codex MCP: <https://developers.openai.com/codex/mcp/>
-- VS Code MCP configuration reference: <https://code.visualstudio.com/docs/agents/reference/mcp-configuration>
-- Windsurf / Devin Cascade MCP: <https://docs.windsurf.com/plugins/cascade/mcp>
-- Cline remote MCP: <https://docs.cline.bot/mcp/connecting-to-a-remote-server>
-- OpenCode MCP servers: <https://opencode.ai/docs/mcp-servers/>
-- Gemini CLI MCP servers: <https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md>
-
-Protocol and infrastructure:
-
-- MCP Streamable HTTP transport: <https://modelcontextprotocol.io/specification/2025-11-25/basic/transports>
-- Cloudflare Bot Fight Mode: <https://developers.cloudflare.com/bots/get-started/bot-fight-mode/>
-- Codex `ToolAnnotations` approval issue: <https://github.com/openai/codex/issues/68412>
+[`docs/TESTED.md`](docs/TESTED.md) records the client versions and commands actually run, plus the clients that are docs-only. `npm test` keeps the README status table in sync with `src/clients.mjs`.
 
 ## Contributing
 
-PRs that add live-test evidence for VS Code, Windsurf/Devin, or newer versions of the live-tested clients are welcome. Keep the status honest: update `live` in `src/clients.mjs`, add the raw-safe transcript to `docs/TESTED.md`, run `node scripts/sync.mjs`, then `npm run check`. Do not include real tokens in configs, docs, or logs.
+PRs that add live-test evidence for docs-only clients or newer client versions are welcome. Keep status claims honest, use fake tokens, and run `node scripts/sync.mjs && npm run check` before opening a PR. Do not include real tokens or local profile paths in configs, docs, tests, or logs.
 
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
 
 Not affiliated with or endorsed by Cursor, Anthropic, OpenAI, Microsoft, Cognition/Windsurf, Cline, OpenCode, or Google. Client names and trademarks belong to their respective owners.
+
+Maintained by Seech — live ADR registry for coding agents over read-only MCP.

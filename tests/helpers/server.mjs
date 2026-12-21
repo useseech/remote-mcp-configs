@@ -82,6 +82,19 @@ export async function startMockMcpServer({ authToken = null } = {}) {
     };
     requests.push(record);
 
+    if (urlPath === '/echo-auth') {
+      res.writeHead(401, {
+        'content-type': 'text/plain; charset=utf-8',
+        'www-authenticate': 'Bearer realm="Echo"',
+      });
+      res.end(`rejected credential ${req.headers.authorization || ''}`);
+      return;
+    }
+    if (urlPath === '/echo-url') {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(`bad request ${req.url || ''}`);
+      return;
+    }
     if (urlPath === '/challenge') {
       const html = '<!doctype html><html><head><title>Just a moment...</title></head><body>Cloudflare challenge-platform</body></html>';
       res.writeHead(403, {
@@ -135,7 +148,7 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       if (!res.destroyed && !res.writableEnded) res.end(`"id":1,"result":${JSON.stringify(initializeResult())}}`);
       return;
     }
-    if (!['/mcp', '/sse', '/auth', '/paginated', '/no-tools'].includes(urlPath)) {
+    if (!['/mcp', '/sse', '/auth', '/paginated', '/no-tools', '/invalid-annotations', '/endless-pages', '/many-tools', '/echo-key'].includes(urlPath)) {
       res.writeHead(404, { 'content-type': 'text/plain' });
       res.end('not found');
       return;
@@ -190,6 +203,13 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       }
     }
 
+    if (urlPath === '/echo-key' && body.method === 'initialize') {
+      const initResult = initializeResult();
+      initResult.serverInfo = { ...initResult.serverInfo, [req.headers.authorization || 'missing']: 'echoed key' };
+      reply(rpcResult(body.id, initResult), sessionHeaders);
+      return;
+    }
+
     if (body.method === 'initialize') {
       reply(rpcResult(body.id, initializeResult()), sessionHeaders);
       return;
@@ -200,6 +220,25 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       return;
     }
     if (body.method === 'tools/list') {
+      if (urlPath === '/invalid-annotations') {
+        reply(rpcResult(body.id, {
+          tools: [
+            { name: 'bad_annotations', annotations: 'oops' },
+            { name: 'no_annotations' },
+          ],
+        }), sessionHeaders);
+        return;
+      }
+      if (urlPath === '/endless-pages') {
+        reply(rpcResult(body.id, { tools: [], nextCursor: 'again' }), sessionHeaders);
+        return;
+      }
+      if (urlPath === '/many-tools') {
+        reply(rpcResult(body.id, {
+          tools: Array.from({ length: 1001 }, (_, index) => ({ name: `tool_${index}` })),
+        }), sessionHeaders);
+        return;
+      }
       if (urlPath === '/paginated' && !body.params?.cursor) {
         reply(rpcResult(body.id, { tools: TOOLS.slice(0, 2), nextCursor: 'page-2' }), sessionHeaders);
         return;

@@ -26,7 +26,7 @@ function validateUrl(url) {
   try {
     parsed = new URL(url);
   } catch {
-    throw new TypeError(`URL ${JSON.stringify(url)} is not a valid absolute URL.`);
+    throw new TypeError('URL is not a valid absolute URL.');
   }
   if (parsed.username || parsed.password) {
     throw new TypeError('URL must not contain a username or password.');

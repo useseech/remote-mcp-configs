@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLIENTS } from '../src/clients.mjs';
+import { CLIENTS, EXAMPLE_NAME, EXAMPLE_URL } from '../src/clients.mjs';
 import { generateConfig } from '../src/generate.mjs';
 import { detectClient, validateConfig } from '../src/validate.mjs';
 
@@ -29,7 +29,7 @@ test('every shipped template validates with one Streamable HTTP server and no wa
   const expectations = {
     cursor: { variant: 'mcp-json', headers: ['Authorization'] },
     'claude-code': { variant: 'mcp-json', headers: ['Authorization'] },
-    codex: { variant: 'codex', bearerTokenEnvVar: 'SEECH_MCP_TOKEN', headers: [] },
+    codex: { variant: 'codex', bearerTokenEnvVar: 'MCP_TOKEN', headers: [] },
     vscode: { variant: 'editor', headers: ['Authorization'] },
     windsurf: { variant: 'mcp-config', headers: ['Authorization'] },
     cline: { variant: 'flat', headers: ['Authorization'] },
@@ -44,8 +44,8 @@ test('every shipped template validates with one Streamable HTTP server and no wa
     assert.deepEqual(result.warnings, [], `${client.id} should have no warnings`);
     assert.equal(result.servers.length, 1);
     const server = result.servers[0];
-    assert.equal(server.name, 'seech');
-    assert.equal(server.url, 'https://useseech.com/mcp');
+    assert.equal(server.name, EXAMPLE_NAME);
+    assert.equal(server.url, EXAMPLE_URL);
     assert.equal(server.transport, 'streamable-http');
     assert.equal(server.variant, expectations[client.id].variant);
     assert.deepEqual(server.headers, expectations[client.id].headers);
@@ -199,6 +199,67 @@ test('Gemini CLI accepts httpUrl and url+type:http, rejects bare url as SSE', ()
   assertError('gemini', json({ mcpServers: { x: { httpUrl: 'https://a.example/mcp', timeout: -1 } } }), 'invalid_field');
 });
 
+test('documented URL template placeholders are accepted while unknown templates are rejected', () => {
+  const cursor = validate('cursor', json({ mcpServers: { x: { url: 'https://${env:MCP_HOST}/mcp' } } }));
+  assert.equal(cursor.valid, true, JSON.stringify(cursor.errors));
+  assert.equal(cursor.servers[0].url, null);
+  assert.equal(cursor.servers[0].urlHasPlaceholder, true);
+
+  const claude = validate('claude-code', json({ mcpServers: { x: { type: 'http', url: '${MCP_URL}' } } }));
+  assert.equal(claude.valid, true, JSON.stringify(claude.errors));
+
+  const editor = validate('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }));
+  assert.equal(editor.valid, true, JSON.stringify(editor.errors));
+
+  const portable = validate('vscode', json({ mcpServers: { x: { type: 'http', url: 'https://${MCP_HOST}/mcp' } } }));
+  assert.equal(portable.valid, true, JSON.stringify(portable.errors));
+
+  const opencode = validate('opencode', json({ mcp: { servers: { x: { type: 'remote', url: '{env:MCP_URL}' } } } }));
+  assert.equal(opencode.valid, true, JSON.stringify(opencode.errors));
+
+  const gemini = validate('gemini', json({ mcpServers: { x: { httpUrl: 'https://$MCP_HOST/mcp' } } }));
+  assert.equal(gemini.valid, true, JSON.stringify(gemini.errors));
+  const geminiFull = validate('gemini', json({ mcpServers: { x: { httpUrl: '${MCP_URL}' } } }));
+  assert.equal(geminiFull.valid, true, JSON.stringify(geminiFull.errors));
+
+  const windsurf = validate('windsurf', json({ mcpServers: { x: { serverUrl: 'https://${env:MCP_HOST}/mcp' } } }));
+  assert.equal(windsurf.valid, true, JSON.stringify(windsurf.errors));
+
+  assertError('codex', '[mcp_servers.x]\nurl = "https://${MCP_HOST}/mcp"\n', 'invalid_url', 'config.toml');
+});
+
+test('URL templates still enforce HTTPS, reject credentials and check query/input references', () => {
+  const cursor = (url) => validate('cursor', json({ mcpServers: { x: { url } } }));
+  assertError('cursor', json({ mcpServers: { x: { url: 'http://${env:HOST}/mcp' } } }), 'insecure_http');
+  assertError('cursor', json({ mcpServers: { x: { url: 'ftp://${env:HOST}/mcp' } } }), 'unsupported_scheme');
+  assertError('cursor', json({ mcpServers: { x: { url: 'https://user:pass@${env:HOST}/mcp' } } }), 'embedded_credentials');
+  const localTemplate = cursor('http://localhost:${env:PORT}/mcp');
+  assert.equal(localTemplate.valid, true, JSON.stringify(localTemplate.errors));
+  assert.ok(hasCode(localTemplate.warnings, 'localhost_http'));
+  const withPort = cursor('https://${env:HOST}:${env:PORT}/mcp');
+  assert.equal(withPort.valid, true, JSON.stringify(withPort.errors));
+  assert.equal(withPort.servers[0].urlHasPlaceholder, true);
+  const queryTemplate = cursor('https://${env:HOST}/mcp?token=abc');
+  assert.equal(queryTemplate.valid, true, JSON.stringify(queryTemplate.errors));
+  assert.ok(hasCode(queryTemplate.warnings, 'secret_in_url'));
+  assertError('cursor', json({ mcpServers: { x: { url: 'https://${HOST}/mcp' } } }), 'invalid_url');
+
+  assertError('vscode', json({
+    servers: { x: { type: 'http', url: '${input:missing}' } },
+  }), 'unknown_input_reference');
+  assertError('vscode', json({
+    servers: { x: { type: 'http', url: '${MCP_URL}' } },
+  }), 'invalid_url');
+  const editor = validate('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }));
+  assert.equal(editor.valid, true, JSON.stringify(editor.errors));
+});
+
 test('header validation rejects whitespace/injection/case duplicates and warns on literal auth', () => {
   const claude = (headers) => json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', headers } } });
   assertError('claude-code', claude({ Authorization: 'Bearer x\r\nX-Evil: 1' }), 'header_injection');
@@ -209,6 +270,10 @@ test('header validation rejects whitespace/injection/case duplicates and warns o
   const literal = validate('claude-code', claude({ Authorization: 'Bearer abc123' }));
   assert.equal(literal.valid, true);
   assert.ok(hasCode(literal.warnings, 'literal_auth_header'));
+  const literalSensitive = validate('claude-code', claude({ Authorization: 'Basic dXNlcjpwYXNz', 'X-Api-Key': 'literal-secret' }));
+  assert.equal(literalSensitive.warnings.filter((item) => item.code === 'literal_auth_header').length, 2);
+  const envSensitive = validate('claude-code', claude({ 'X-Api-Key': '${env:API_KEY}' }));
+  assert.equal(hasCode(envSensitive.warnings, 'literal_auth_header'), false);
   const placeholder = validate('claude-code', claude({ Authorization: 'Bearer ${TOKEN}' }));
   assert.equal(hasCode(placeholder.warnings, 'literal_auth_header'), false);
 });
@@ -226,6 +291,12 @@ test('URL validation rejects insecure HTTP, credentials and whitespace and warns
   const secret = validate('cursor', json({ mcpServers: { x: { url: 'https://example.com/mcp?token=abc' } } }));
   assert.equal(secret.valid, true);
   assert.ok(hasCode(secret.warnings, 'secret_in_url'));
+  assert.equal(secret.servers[0].url, 'https://example.com/mcp');
+  assert.equal(JSON.stringify(secret).includes('token=abc'), false);
+  const malformed = validate('cursor', cursor('ht!tp://super-secret-value'));
+  assert.equal(malformed.valid, false);
+  assert.equal(JSON.stringify(malformed).includes('super-secret-value'), false);
+  assert.match(malformed.errors[0].message, /value omitted/);
 });
 
 test('header env syntax warnings match each client', () => {
@@ -241,6 +312,8 @@ test('header env syntax warnings match each client', () => {
   assert.ok(hasCode(portable.warnings, 'env_syntax'));
   const windsurf = validate('windsurf', json({ mcpServers: { x: { serverUrl: 'https://a.example/mcp', headers: { Authorization: 'Bearer ${TOKEN}' } } } }));
   assert.ok(hasCode(windsurf.warnings, 'env_syntax'));
+  const cline = validate('cline', json({ mcpServers: { x: { type: 'streamableHttp', url: 'https://a.example/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } } }));
+  assert.ok(hasCode(cline.warnings, 'env_syntax'));
 });
 
 test('unknown keys are reported as warnings instead of being silently accepted', () => {

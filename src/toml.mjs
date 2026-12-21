@@ -249,7 +249,7 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     if (/^[+-]?(?:0|[1-9]\d*)(?:_\d+)*$/.test(token)) return Number(token.replace(/_/g, ''));
     if (/^[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)$/.test(token)) return Number(token.replace(/_/g, ''));
     if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(token)) return token;
-    fail(`Unsupported TOML value "${token}"`, { path, offset: start });
+    fail('Unsupported bare TOML value (strings must be quoted; value omitted to avoid echoing secrets)', { path, offset: start });
   }
 
   function parseValue(path) {
@@ -261,12 +261,21 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     return parseBareValue(path);
   }
 
+  function defineOwn(target, key, value) {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+
   function assignPath(target, keyPath, value, path) {
     let cursor = target;
     for (let i = 0; i < keyPath.length - 1; i += 1) {
       const segment = keyPath[i];
       if (!Object.prototype.hasOwnProperty.call(cursor, segment)) {
-        cursor[segment] = {};
+        defineOwn(cursor, segment, {});
       } else if (cursor[segment] === null || typeof cursor[segment] !== 'object' || Array.isArray(cursor[segment])) {
         fail(`Key "${segment}" is not a table`, { path: [...keyPath.slice(0, i), segment].join('.') });
       }
@@ -279,19 +288,14 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
         path: [...keyPath.slice(0, -1), last].join('.'),
       });
     }
-    Object.defineProperty(cursor, last, {
-      value,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
+    defineOwn(cursor, last, value);
   }
 
   function resolveTable(root, keyPath) {
     let cursor = root;
     for (const segment of keyPath) {
       if (!Object.prototype.hasOwnProperty.call(cursor, segment)) {
-        cursor[segment] = {};
+        defineOwn(cursor, segment, {});
       } else if (cursor[segment] === null || typeof cursor[segment] !== 'object' || Array.isArray(cursor[segment])) {
         fail(`Cannot define table "${keyPath.join('.')}": key "${segment}" is not a table`, {
           code: 'table_conflict',

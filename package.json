@@ -1,6 +1,6 @@
 {
   "name": "remote-mcp-configs",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Validated remote Streamable HTTP MCP configs for 8 clients, plus a zero-dependency validator and live MCP probe.",
   "type": "module",
   "license": "MIT",

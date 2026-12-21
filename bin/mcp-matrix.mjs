@@ -87,6 +87,21 @@ function readInput(filePath) {
   }
 }
 
+function setHeader(target, name, value) {
+  const lower = name.toLowerCase();
+  for (const existing of Object.keys(target)) {
+    if (existing.toLowerCase() === lower) delete target[existing];
+  }
+  target[name] = value;
+}
+
+function mergeHeaders(base, overrides) {
+  const merged = Object.create(null);
+  for (const [name, value] of Object.entries(base || {})) merged[name] = value;
+  for (const [name, value] of Object.entries(overrides || {})) setHeader(merged, name, value);
+  return merged;
+}
+
 function displayUrlSafe(url) {
   if (typeof url !== 'string') return '(missing)';
   try {
@@ -239,6 +254,9 @@ function printProbeHuman(result) {
       if (s.issues.length) {
         for (const issue of s.issues.slice(0, 5)) process.stdout.write(`    issue: ${issue.tool}: ${issue.message}\n`);
       }
+      if (tools.truncated) {
+        process.stdout.write('    result truncated at probe limit (20 pages / 1000 tools); counts are partial\n');
+      }
     }
   } else {
     process.stdout.write(`FAIL ${displayUrlSafe(result.url)}\n`);
@@ -269,10 +287,10 @@ async function cmdProbe(argv) {
     timeoutMs = Number(flags.timeout);
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new UsageError('--timeout must be a positive number of milliseconds.');
   }
-  const extraHeaders = {};
+  const extraHeaders = Object.create(null);
   for (const raw of flags.header || []) {
     const [name, value] = parseHeaderArg(raw);
-    extraHeaders[name] = value;
+    setHeader(extraHeaders, name, value);
   }
 
   let target;
@@ -286,7 +304,7 @@ async function cmdProbe(argv) {
         fileName: flags.file,
         serverName: flags.server,
       });
-      target = { url: loaded.url, headers: { ...loaded.headers, ...extraHeaders } };
+      target = { url: loaded.url, headers: mergeHeaders(loaded.headers, extraHeaders) };
     } catch (error) {
       if (error instanceof ConfigProbeError) {
         if (flags.json) {
@@ -341,11 +359,8 @@ try {
   const code = await main();
   process.exitCode = code;
 } catch (error) {
-  if (error instanceof UsageError || error instanceof ProbeInputError) {
-    process.stderr.write(`error: ${error.message}\n`);
-    process.exitCode = 2;
-  } else {
-    process.stderr.write(`error: ${error?.stack || error}\n`);
-    process.exitCode = 2;
-  }
+  const known = error instanceof UsageError || error instanceof ProbeInputError || error?.code === 'unknown_client';
+  const message = known || !process.env.MCP_MATRIX_DEBUG ? (error?.message || String(error)) : (error?.stack || String(error));
+  process.stderr.write(`error: ${message}\n`);
+  process.exitCode = 2;
 }

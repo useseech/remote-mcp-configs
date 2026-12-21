@@ -1,8 +1,8 @@
-export const VERSION = '1.0.0';
+export const VERSION = '0.1.0';
 
-export const EXAMPLE_NAME = 'seech';
-export const EXAMPLE_URL = 'https://useseech.com/mcp';
-export const EXAMPLE_TOKEN_ENV = 'SEECH_MCP_TOKEN';
+export const EXAMPLE_NAME = 'example';
+export const EXAMPLE_URL = 'https://mcp.example.com/mcp';
+export const EXAMPLE_TOKEN_ENV = 'MCP_TOKEN';
 
 export const STATUS_LIVE = 'live';
 export const STATUS_DOCS = 'docs';
@@ -126,7 +126,7 @@ export const CLIENTS = [
     table: {
       config: '`cline_mcp_settings.json` → `mcpServers`',
       shape: '`type: "streamableHttp"` + `url` + `headers`; CLI 3.0.77 also writes nested `transport`',
-      token: 'literal header in docs; template uses `<YOUR_SEECH_MCP_TOKEN>`',
+      token: 'literal header in docs; template uses `<YOUR_MCP_TOKEN>`',
       trap: 'Omitted `type` defaults to legacy SSE; docs are flat while CLI 3.0.77 writes nested `transport`',
     },
   },
@@ -135,7 +135,7 @@ export const CLIENTS = [
     name: 'OpenCode',
     exampleFile: 'configs/opencode.opencode.jsonc',
     format: 'json',
-    configFiles: ['opencode.json / opencode.jsonc (project)', 'global config via `opencode mcp add --global`'],
+    configFiles: ['opencode.json / opencode.jsonc (project)', 'global config via opencode mcp add --global'],
     docsUrl: 'https://opencode.ai/docs/mcp-servers/',
     envSyntax: '{env:NAME}',
     status: STATUS_LIVE,
@@ -180,7 +180,9 @@ export function getClient(id) {
   const client = CLIENTS.find((item) => item.id === id);
   if (!client) {
     const ids = CLIENTS.map((item) => item.id).join(', ');
-    throw new Error(`Unknown client "${id}". Expected one of: ${ids}`);
+    const error = new Error(`Unknown client "${id}". Expected one of: ${ids}`);
+    error.code = 'unknown_client';
+    throw error;
   }
   return client;
 }

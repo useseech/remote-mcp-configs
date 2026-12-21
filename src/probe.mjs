@@ -4,6 +4,9 @@ import { parseToml } from './toml.mjs';
 import { validateConfig } from './validate.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SENSITIVE_HEADER_RE = /authorization|api[-_]?key|token|secret|cookie|password/i;
+const SENSITIVE_QUERY_KEY_RE = /token|key|secret|auth|password|passcode|signature|sig|credential/i;
+const RESERVED_PROBE_HEADERS = new Set(['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version']);
 const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
 const MAX_TOOLS = 1000;
 const MAX_PAGES = 20;
@@ -29,10 +32,6 @@ function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 export function validateProbeUrl(value) {
   if (typeof value !== 'string' || !value.trim()) {
     throw new ProbeInputError('URL must be a non-empty string.');
@@ -44,7 +43,7 @@ export function validateProbeUrl(value) {
   try {
     parsed = new URL(value);
   } catch {
-    throw new ProbeInputError(`URL ${JSON.stringify(value)} is not a valid absolute URL.`);
+    throw new ProbeInputError('URL is not a valid absolute URL (value omitted to avoid echoing secrets).');
   }
   if (parsed.username || parsed.password) {
     throw new ProbeInputError('URL must not contain a username or password.');
@@ -64,7 +63,7 @@ export function parseHeaderArg(input) {
   }
   const match = /^([^:=]+?)\s*[:=]\s*(.+)$/.exec(input);
   if (!match) {
-    throw new ProbeInputError(`Header ${JSON.stringify(input)} must be in "Name: Value" or "Name=Value" form.`);
+    throw new ProbeInputError('Header must be in "Name: Value" or "Name=Value" form (value omitted to avoid echoing secrets).');
   }
   const name = match[1].trim();
   const value = match[2];
@@ -73,6 +72,9 @@ export function parseHeaderArg(input) {
   }
   if (/[\r\n]/.test(value)) {
     throw new ProbeInputError(`Header ${JSON.stringify(name)} must not contain a line break.`);
+  }
+  if (value !== value.trim()) {
+    throw new ProbeInputError(`Header ${JSON.stringify(name)} must not have leading or trailing whitespace.`);
   }
   return [name, value];
 }
@@ -84,27 +86,62 @@ function envValue(env, name) {
   return String(env[name]);
 }
 
-export function resolveTemplate(value, env = process.env) {
-  if (typeof value !== 'string') return value;
-  let result = value;
-  if (/\$\{input:([^}]+)\}/.test(result)) {
-    throw new ProbeInputError('Config uses ${input:...}; probe cannot prompt interactively. Pass --header "Authorization: Bearer ..." or replace the input placeholder with a default value.');
+function templatePatternFor(client, variant) {
+  if (!client) {
+    return /\$\{input:(?<input>[^}]+)\}|\$\{(?<fallbackName>[A-Za-z_][A-Za-z0-9_]*):-(?<fallback>[^}]*)\}|\$\{env:(?<envBraced>[A-Za-z_][A-Za-z0-9_]*)\}|\{env:(?<envBrace>[A-Za-z_][A-Za-z0-9_]*)\}|\$\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?<bare>[A-Za-z_][A-Za-z0-9_]*)/g;
   }
-  result = result.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}/g, (_, name, fallback) => (
-    Object.prototype.hasOwnProperty.call(env, name) && env[name] !== undefined && env[name] !== '' ? String(env[name]) : fallback
-  ));
-  result = result.replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => envValue(env, name));
-  result = result.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => envValue(env, name));
-  result = result.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => envValue(env, name));
-  result = result.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, name) => envValue(env, name));
-  if (/<YOUR_[A-Z0-9_]+>/i.test(result)) {
-    const placeholder = /<YOUR_[A-Z0-9_]+>/i.exec(result)[0];
-    throw new ProbeInputError(`Config still contains placeholder ${placeholder}; replace it before probing.`);
+  if (client === 'cursor' || client === 'windsurf') {
+    return /\$\{env:(?<envBraced>[A-Za-z_][A-Za-z0-9_]*)\}/g;
   }
-  return result;
+  if (client === 'claude-code' || (client === 'vscode' && variant === 'portable')) {
+    return /\$\{(?<fallbackName>[A-Za-z_][A-Za-z0-9_]*):-(?<fallback>[^}]*)\}|\$\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}/g;
+  }
+  if (client === 'vscode') {
+    return /\$\{input:(?<input>[^}]+)\}|\$\{env:(?<envBraced>[A-Za-z_][A-Za-z0-9_]*)\}/g;
+  }
+  if (client === 'opencode') {
+    return /\{env:(?<envBrace>[A-Za-z_][A-Za-z0-9_]*)\}/g;
+  }
+  if (client === 'gemini') {
+    return /\$\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?<bare>[A-Za-z_][A-Za-z0-9_]*)/g;
+  }
+  return null;
 }
 
-function extractRawServer(client, root, serverName, env) {
+export function resolveTemplate(value, env = process.env, { client = null, variant = null, inputs = null } = {}) {
+  if (typeof value !== 'string') return value;
+  const sourceEnv = env || {};
+  const supportsInput = !client || (client === 'vscode' && variant !== 'portable');
+  if (/\$\{input:[^}]+\}/.test(value) && !(supportsInput && inputs)) {
+    throw new ProbeInputError('Config uses ${input:...}; probe cannot prompt interactively. Pass --header "Authorization: Bearer ..." or replace the input placeholder with a default value.');
+  }
+  const placeholder = /<YOUR_[A-Z0-9_]+>/i.exec(value);
+  if (placeholder) {
+    throw new ProbeInputError(`Config still contains placeholder ${placeholder[0]}; replace it before probing.`);
+  }
+  const pattern = templatePatternFor(client, variant);
+  if (!pattern) return value;
+  return value.replace(pattern, (...args) => {
+    const groups = args.at(-1);
+    if (groups.input !== undefined) {
+      if (!inputs || !inputs.has(groups.input)) {
+        throw new ProbeInputError(`Config input "${groups.input}" has no default value; probe cannot prompt interactively.`);
+      }
+      return inputs.get(groups.input);
+    }
+    if (groups.fallbackName !== undefined) {
+      return Object.prototype.hasOwnProperty.call(sourceEnv, groups.fallbackName)
+        && sourceEnv[groups.fallbackName] !== undefined
+        && sourceEnv[groups.fallbackName] !== ''
+        ? String(sourceEnv[groups.fallbackName])
+        : groups.fallback;
+    }
+    const name = groups.envBraced ?? groups.envBrace ?? groups.braced ?? groups.bare;
+    return envValue(sourceEnv, name);
+  });
+}
+
+function extractRawServer(client, root, serverName, env, variant) {
   let entry;
   let url;
   let headers;
@@ -159,29 +196,16 @@ function extractRawServer(client, root, serverName, env) {
   if (typeof url !== 'string') {
     throw new ProbeInputError(`Could not read URL for server "${serverName}" from the ${client} config.`);
   }
-  let resolvedUrl = resolveTemplate(url, env);
-  if (inputs) {
-    resolvedUrl = resolvedUrl.replace(/\$\{input:([^}]+)\}/g, (_, id) => {
-      if (!inputs.has(id)) {
-        throw new ProbeInputError(`Config input "${id}" has no default value; probe cannot prompt interactively.`);
-      }
-      return inputs.get(id);
-    });
+  if (isObject(entry) && (entry.headersHelper || entry.http_headers_helper)) {
+    throw new ProbeInputError(`${client} config uses a local header helper; probe does not execute helper commands. Pass --header explicitly or test in the client.`);
   }
-  const resolvedHeaders = {};
+  const templateOptions = { client, variant, inputs };
+  const resolvedUrl = resolveTemplate(url, env, templateOptions);
+  const resolvedHeaders = Object.create(null);
   if (isObject(headers)) {
     for (const [name, value] of Object.entries(headers)) {
       if (typeof value !== 'string') continue;
-      let resolved = value;
-      if (inputs) {
-        resolved = resolved.replace(/\$\{input:([^}]+)\}/g, (_, id) => {
-          if (!inputs.has(id)) {
-            throw new ProbeInputError(`Config input "${id}" has no default value; probe cannot prompt interactively.`);
-          }
-          return inputs.get(id);
-        });
-      }
-      resolvedHeaders[name] = resolveTemplate(resolved, env);
+      resolvedHeaders[name] = resolveTemplate(value, env, templateOptions);
     }
   }
   if (envHttpHeaders && isObject(envHttpHeaders)) {
@@ -218,20 +242,120 @@ export function loadProbeTargetFromConfig({ client, content, fileName = '<input>
   if (!names.includes(selected)) {
     throw new ProbeInputError(`Server "${selected}" not found in config. Available: ${names.join(', ')}`);
   }
+  const selectedMeta = validation.servers.find((server) => server.name === selected);
+  if (selectedMeta?.disabled) {
+    throw new ProbeInputError(`Server "${selected}" is disabled in config; enable it before probing.`);
+  }
   const meta = getClient(client);
   const root = meta.format === 'toml' ? parseToml(content, { fileName }) : parseJsonc(content, { fileName });
-  const raw = extractRawServer(client, root, selected, env);
+  const raw = extractRawServer(client, root, selected, env, selectedMeta?.variant);
   const parsedUrl = validateProbeUrl(raw.url);
   return { serverName: selected, url: parsedUrl.toString(), headers: raw.headers, validation };
 }
 
-function redactBodySnippet(text) {
-  return String(text || '')
-    .replace(/Bearer\s+(?!(?:token|required|authentication|auth)\b)[A-Za-z0-9._~+\/-]{6,}/gi, 'Bearer <redacted>')
+function collectSecrets(headers, url = null) {
+  const secrets = new Set();
+  const add = (value) => {
+    if (typeof value === 'string' && value.length > 0) secrets.add(value);
+  };
+  if (isObject(headers)) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value !== 'string' || !value) continue;
+      const sensitive = SENSITIVE_HEADER_RE.test(name);
+      if (sensitive) add(value);
+      const bearer = /^Bearer\s+(.+)$/i.exec(value);
+      if (bearer && bearer[1] && (sensitive || bearer[1].length >= 4)) add(bearer[1]);
+    }
+  }
+  if (url) {
+    try {
+      const parsed = url instanceof URL ? url : new URL(String(url));
+      let hasSensitiveQuery = false;
+      for (const [name, value] of parsed.searchParams) {
+        if (!value || !SENSITIVE_QUERY_KEY_RE.test(name)) continue;
+        hasSensitiveQuery = true;
+        add(value);
+        add(encodeURIComponent(value));
+        add(`${name}=${value}`);
+      }
+      if (hasSensitiveQuery) add(parsed.search);
+    } catch {
+      // Invalid URLs are rejected before any request is made.
+    }
+  }
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+
+function redactSensitiveText(text, secrets = []) {
+  let output = String(text ?? '');
+  for (const secret of secrets) {
+    if (secret) output = output.split(secret).join('<redacted>');
+  }
+  return output.replace(/Bearer\s+(?!(?:token|required|authentication|auth)\b)[A-Za-z0-9._~+\/-]{6,}/gi, 'Bearer <redacted>');
+}
+
+function redactBodySnippet(text, secrets = []) {
+  return redactSensitiveText(text, secrets)
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 240);
+}
+
+function scrubValue(value, secrets, { scrubKeys = false } = {}) {
+  if (typeof value === 'string') return redactSensitiveText(value, secrets);
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') {
+    return secrets.includes(String(value)) ? '<redacted>' : value;
+  }
+  if (Array.isArray(value)) return value.map((item) => scrubValue(item, secrets, { scrubKeys }));
+  if (isObject(value)) {
+    const output = {};
+    for (const [key, item] of Object.entries(value)) {
+      const cleanKey = scrubKeys ? redactSensitiveText(key, secrets) : key;
+      Object.defineProperty(output, cleanKey, {
+        value: scrubValue(item, secrets, { scrubKeys }),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+    return output;
+  }
+  return value;
+}
+
+function scrubProbeResult(result, secrets) {
+  const text = (value) => (typeof value === 'string' ? redactSensitiveText(value, secrets) : value);
+  const summary = result.toolsList?.summary;
+  return {
+    ...result,
+    cloudflare: { ...result.cloudflare },
+    initialize: result.initialize ? {
+      ...result.initialize,
+      contentType: text(result.initialize.contentType),
+      protocolVersion: text(result.initialize.protocolVersion),
+      serverInfo: isObject(result.initialize.serverInfo)
+        ? scrubValue(result.initialize.serverInfo, secrets, { scrubKeys: true })
+        : result.initialize.serverInfo,
+      capabilities: Array.isArray(result.initialize.capabilities) ? result.initialize.capabilities.map(text) : result.initialize.capabilities,
+    } : null,
+    initialized: result.initialized ? { ...result.initialized } : null,
+    toolsList: result.toolsList ? {
+      ...result.toolsList,
+      contentType: text(result.toolsList.contentType),
+      summary: summary ? {
+        ...summary,
+        issues: Array.isArray(summary.issues)
+          ? summary.issues.map((issue) => ({ ...issue, tool: text(issue.tool) }))
+          : summary.issues,
+      } : summary,
+    } : null,
+    error: result.error ? {
+      ...result.error,
+      message: text(result.error.message),
+      ...(typeof result.error.wwwAuthenticate === 'string' ? { wwwAuthenticate: text(result.error.wwwAuthenticate) } : {}),
+    } : null,
+  };
 }
 
 function isCloudflare(headers) {
@@ -251,9 +375,9 @@ function isChallengeResponse(status, headers, body, contentType) {
   return headers.has('cf-ray') && html && cfMitigated !== '';
 }
 
-function classifyHttpFailure({ stage, status, headers, body, hadAuth }) {
+function classifyHttpFailure({ stage, status, headers, body, hadAuth, secrets = [] }) {
   const contentType = (headers.get('content-type') || '').toLowerCase();
-  const snippet = redactBodySnippet(body);
+  const snippet = redactBodySnippet(body, secrets);
   const wwwAuthenticate = headers.get('www-authenticate') || undefined;
   const base = {
     code: 'http_error',
@@ -333,7 +457,7 @@ function parseSseMessages(text) {
   return messages;
 }
 
-function parseRpcResponse({ status, headers, body }) {
+function parseRpcResponse({ status, headers, body }, secrets = []) {
   const contentType = (headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('text/event-stream')) {
     const messages = parseSseMessages(body);
@@ -350,7 +474,7 @@ function parseRpcResponse({ status, headers, body }) {
       return {
         error: {
           code: 'invalid_mcp_response',
-          message: `Response declared JSON but did not parse: ${redactBodySnippet(body) || error.message}`,
+          message: `Response declared JSON but did not parse: ${redactBodySnippet(body, secrets) || error.message}`,
         },
       };
     }
@@ -441,10 +565,16 @@ function summarizeTools(tools) {
       addIssue(String(tool?.name ?? '(unnamed)'), 'Tool entry has no string name.');
       continue;
     }
-    if (!isObject(tool.annotations)) {
+    if (!hasOwn(tool, 'annotations')) {
       summary.missingAnnotations += 1;
       for (const field of fields) summary[field].missing += 1;
       addIssue(tool.name, 'annotations object is missing.');
+      continue;
+    }
+    if (!isObject(tool.annotations)) {
+      summary.invalidAnnotations += 1;
+      for (const field of fields) summary[field].invalid += 1;
+      addIssue(tool.name, `annotations is ${typeof tool.annotations}, expected an object.`);
       continue;
     }
     summary.annotated += 1;
@@ -468,30 +598,44 @@ function summarizeTools(tools) {
   return summary;
 }
 
-export async function probeMcp({
+async function probeMcpInternal({
   url,
   headers = {},
   timeoutMs = 15000,
   protocolVersion = DEFAULT_PROTOCOL_VERSION,
   fetchImpl = globalThis.fetch,
-}) {
+} = {}) {
   const started = Date.now();
   const parsedUrl = validateProbeUrl(url);
   if (typeof fetchImpl !== 'function') {
     throw new ProbeInputError('No fetch implementation available (Node 20+ is required).');
   }
-  const cleanHeaders = {};
+  if (!isObject(headers)) {
+    throw new ProbeInputError('headers must be an object mapping header names to string values.');
+  }
+  const cleanHeaders = Object.create(null);
+  const seenHeaderNames = new Set();
   for (const [name, value] of Object.entries(headers)) {
     if (!HEADER_NAME_RE.test(name)) throw new ProbeInputError(`Invalid header name ${JSON.stringify(name)}.`);
     if (typeof value !== 'string' || /[\r\n]/.test(value)) throw new ProbeInputError(`Invalid value for header ${JSON.stringify(name)}.`);
+    const lowerName = name.toLowerCase();
+    if (seenHeaderNames.has(lowerName)) {
+      throw new ProbeInputError(`Header ${JSON.stringify(name)} duplicates another header ignoring case.`);
+    }
+    if (RESERVED_PROBE_HEADERS.has(lowerName)) {
+      throw new ProbeInputError(`Header ${JSON.stringify(name)} is managed by the probe and cannot be set explicitly.`);
+    }
+    seenHeaderNames.add(lowerName);
     cleanHeaders[name] = value;
   }
+  const secrets = collectSecrets(cleanHeaders, parsedUrl);
   const hadAuth = Object.keys(cleanHeaders).some((name) => /^authorization$/i.test(name)) || Object.keys(cleanHeaders).some((name) => /^x-api-key$/i.test(name));
   const headerNames = Object.keys(cleanHeaders);
   const result = {
     schemaVersion: 1,
     ok: false,
-    url: parsedUrl.toString(),
+    url: `${parsedUrl.origin}${parsedUrl.pathname}`,
+    urlHadQuery: Boolean(parsedUrl.search),
     authHeaderSent: hadAuth,
     headerNames,
     cloudflare: { detected: false, challenge: false },
@@ -524,7 +668,7 @@ export async function probeMcp({
     if (isChallengeResponse(first.status, first.headers, first.body, first.contentType)) {
       result.cloudflare.challenge = true;
     }
-    result.error = classifyHttpFailure({ stage: 'initialize', status: first.status, headers: first.headers, body: first.body, hadAuth });
+    result.error = classifyHttpFailure({ stage: 'initialize', status: first.status, headers: first.headers, body: first.body, hadAuth, secrets });
     result.durationMs = Date.now() - started;
     return result;
   }
@@ -541,7 +685,7 @@ export async function probeMcp({
       return result;
     }
   }
-  const parsedInit = parseRpcResponse(first);
+  const parsedInit = parseRpcResponse(first, secrets);
   if (parsedInit.error) {
     result.error = { ...parsedInit.error, stage: 'initialize' };
     result.durationMs = Date.now() - started;
@@ -590,7 +734,7 @@ export async function probeMcp({
     return result;
   }
   if (second.status < 200 || second.status >= 300) {
-    result.error = classifyHttpFailure({ stage: 'initialized', status: second.status, headers: second.headers, body: second.body, hadAuth });
+    result.error = classifyHttpFailure({ stage: 'initialized', status: second.status, headers: second.headers, body: second.body, hadAuth, secrets });
     result.durationMs = Date.now() - started;
     return result;
   }
@@ -602,7 +746,8 @@ export async function probeMcp({
   let firstToolsStatus = null;
   let firstToolsContentType = null;
   let toolsJsonRpcError = null;
-  while (pages < MAX_PAGES && tools.length < MAX_TOOLS) {
+  let truncated = false;
+  while (true) {
     const requestId = 2 + pages;
     const params = cursor ? { cursor } : {};
     const pageResponse = await postJson({
@@ -624,11 +769,11 @@ export async function probeMcp({
       firstToolsContentType = pageResponse.contentType;
     }
     if (pageResponse.status < 200 || pageResponse.status >= 300) {
-      result.error = classifyHttpFailure({ stage: 'tools/list', status: pageResponse.status, headers: pageResponse.headers, body: pageResponse.body, hadAuth });
+      result.error = classifyHttpFailure({ stage: 'tools/list', status: pageResponse.status, headers: pageResponse.headers, body: pageResponse.body, hadAuth, secrets });
       result.durationMs = Date.now() - started;
       return result;
     }
-    const parsedPage = parseRpcResponse(pageResponse);
+    const parsedPage = parseRpcResponse(pageResponse, secrets);
     if (parsedPage.error) {
       result.error = { ...parsedPage.error, stage: 'tools/list' };
       result.durationMs = Date.now() - started;
@@ -651,19 +796,24 @@ export async function probeMcp({
     }
     pages += 1;
     for (const tool of rpc.result.tools) {
-      if (tools.length >= MAX_TOOLS) break;
+      if (tools.length >= MAX_TOOLS) {
+        truncated = true;
+        break;
+      }
       tools.push(tool);
     }
-    if (typeof rpc.result.nextCursor === 'string' && rpc.result.nextCursor) {
-      cursor = rpc.result.nextCursor;
-    } else {
+    const nextCursor = typeof rpc.result.nextCursor === 'string' && rpc.result.nextCursor ? rpc.result.nextCursor : null;
+    if (!nextCursor) break;
+    if (pages >= MAX_PAGES || tools.length >= MAX_TOOLS) {
+      truncated = true;
       break;
     }
+    cursor = nextCursor;
   }
   if (toolsJsonRpcError) {
     const noToolsCapability = !result.initialize.capabilities.includes('tools');
     if (noToolsCapability && toolsJsonRpcError.code === -32601) {
-      result.toolsList = { ok: true, skipped: true, httpStatus: firstToolsStatus, contentType: firstToolsContentType, pages, summary: null };
+      result.toolsList = { ok: true, skipped: true, truncated: false, httpStatus: firstToolsStatus, contentType: firstToolsContentType, pages, summary: null };
       result.ok = true;
       result.durationMs = Date.now() - started;
       return result;
@@ -679,6 +829,7 @@ export async function probeMcp({
   result.toolsList = {
     ok: true,
     skipped: false,
+    truncated,
     httpStatus: firstToolsStatus,
     contentType: firstToolsContentType,
     pages,
@@ -687,4 +838,11 @@ export async function probeMcp({
   result.ok = true;
   result.durationMs = Date.now() - started;
   return result;
+}
+
+export async function probeMcp(options = {}) {
+  const normalizedOptions = isObject(options) ? options : {};
+  const secrets = collectSecrets(normalizedOptions.headers ?? {}, normalizedOptions.url ?? null);
+  const result = await probeMcpInternal(normalizedOptions);
+  return scrubProbeResult(result, secrets);
 }

@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "seech": {
-      "httpUrl": "https://useseech.com/mcp",
+    "example": {
+      "httpUrl": "https://mcp.example.com/mcp",
       "headers": {
-        "Authorization": "Bearer ${SEECH_MCP_TOKEN}"
+        "Authorization": "Bearer ${MCP_TOKEN}"
       }
     }
   }

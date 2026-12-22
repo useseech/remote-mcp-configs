@@ -39,6 +39,9 @@ test('parseJsonc rejects empty and malformed input with explicit error codes', (
   assert.throws(() => parseJsonc('{"a": 01}'), (error) => error.code === 'parse_error');
   assert.throws(() => parseJsonc('{"a": }'), (error) => error.code === 'parse_error');
   assert.throws(() => parseJsonc('[1 2]'), (error) => error.code === 'parse_error');
+  assert.throws(() => parseJsonc('['.repeat(300) + ']'.repeat(300)), (error) => error.code === 'nesting_too_deep');
+  const deep = parseJsonc('['.repeat(200) + ']'.repeat(200));
+  assert.equal(Array.isArray(deep), true);
 });
 
 test('parseJsonc reports line and column and protects the prototype', () => {

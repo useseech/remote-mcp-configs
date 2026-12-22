@@ -95,9 +95,9 @@ The probe performs a real MCP handshake (`initialize` → `notifications/initial
 - `initialize` negotiation, server info, session header, and capabilities;
 - `notifications/initialized` status;
 - per-field `ToolAnnotations` counts as `true`, `false`, `missing`, and `invalid`;
-- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `rate_limited`, `server_error`, `timeout`, `network_error`, and `invalid_mcp_response`.
+- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `redirect_not_followed`, `rate_limited`, `server_error`, `timeout`, `network_error`, and `invalid_mcp_response`.
 
-It sends `Accept: application/json, text/event-stream` on every POST and carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests. It rejects duplicate headers and refuses to let `--header` override the protocol headers it manages. Header values are never printed; server error bodies, JSON-RPC error messages, server-provided object keys, and credential-looking URL query values are scrubbed before output. Reported URLs omit query strings and set `urlHadQuery`.
+It sends `Accept: application/json, text/event-stream` on every POST and carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests. It rejects duplicate headers, refuses to let `--header` override the protocol headers it manages, and does not follow redirects so credentials are never forwarded to another origin. Header values are never printed; server error bodies, JSON-RPC error messages, server-provided object keys, sent header/query values, and reflected URL path secrets are scrubbed before output. Reported URLs omit query strings and set `urlHadQuery`.
 
 ## Client matrix and details
 

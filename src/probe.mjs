@@ -4,8 +4,8 @@ import { parseToml } from './toml.mjs';
 import { validateConfig } from './validate.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const SENSITIVE_HEADER_RE = /authorization|api[-_]?key|token|secret|cookie|password/i;
-const SENSITIVE_QUERY_KEY_RE = /token|key|secret|auth|password|passcode|signature|sig|credential/i;
+const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const AUTH_HEADER_RE = /(?:^|[-_])(?:authorization|authentication|auth|api[-_]?key|key|token|secret|cookie|password|passcode|credential|session)(?:$|[-_])/i;
 const RESERVED_PROBE_HEADERS = new Set(['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version']);
 const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
 const MAX_TOOLS = 1000;
@@ -39,6 +39,9 @@ export function validateProbeUrl(value) {
   if (value !== value.trim()) {
     throw new ProbeInputError('URL must not have leading or trailing whitespace.');
   }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    throw new ProbeInputError('URL must not contain control characters (value omitted to avoid echoing secrets).');
+  }
   let parsed;
   try {
     parsed = new URL(value);
@@ -60,6 +63,12 @@ export function validateProbeUrl(value) {
 export function parseHeaderArg(input) {
   if (typeof input !== 'string') {
     throw new ProbeInputError('Header must be a string in "Name: Value" or "Name=Value" form.');
+  }
+  if (/[\r\n]/.test(input)) {
+    throw new ProbeInputError('Header must not contain a line break (value omitted to avoid echoing secrets).');
+  }
+  if (HEADER_CONTROL_RE.test(input)) {
+    throw new ProbeInputError('Header must not contain control characters (value omitted to avoid echoing secrets).');
   }
   const match = /^([^:=]+?)\s*[:=]\s*(.+)$/.exec(input);
   if (!match) {
@@ -259,26 +268,23 @@ function collectSecrets(headers, url = null) {
     if (typeof value === 'string' && value.length > 0) secrets.add(value);
   };
   if (isObject(headers)) {
-    for (const [name, value] of Object.entries(headers)) {
+    for (const [, value] of Object.entries(headers)) {
       if (typeof value !== 'string' || !value) continue;
-      const sensitive = SENSITIVE_HEADER_RE.test(name);
-      if (sensitive) add(value);
+      add(value);
       const bearer = /^Bearer\s+(.+)$/i.exec(value);
-      if (bearer && bearer[1] && (sensitive || bearer[1].length >= 4)) add(bearer[1]);
+      if (bearer && bearer[1]) add(bearer[1]);
     }
   }
   if (url) {
     try {
       const parsed = url instanceof URL ? url : new URL(String(url));
-      let hasSensitiveQuery = false;
       for (const [name, value] of parsed.searchParams) {
-        if (!value || !SENSITIVE_QUERY_KEY_RE.test(name)) continue;
-        hasSensitiveQuery = true;
+        if (!value) continue;
         add(value);
         add(encodeURIComponent(value));
         add(`${name}=${value}`);
       }
-      if (hasSensitiveQuery) add(parsed.search);
+      add(parsed.search);
     } catch {
       // Invalid URLs are rejected before any request is made.
     }
@@ -329,6 +335,7 @@ function scrubProbeResult(result, secrets) {
   const summary = result.toolsList?.summary;
   return {
     ...result,
+    url: text(result.url),
     cloudflare: { ...result.cloudflare },
     initialize: result.initialize ? {
       ...result.initialize,
@@ -392,6 +399,14 @@ function classifyHttpFailure({ stage, status, headers, body, hadAuth, secrets = 
       code: 'cloudflare_challenge',
       message: `Cloudflare challenge/block page returned (HTTP ${status}).`,
       hint: 'Bot Fight Mode challenges non-browser MCP clients and cannot be skipped with WAF rules; disable it or use Super Bot Fight Mode with a skip rule for /mcp and /.well-known/oauth-*.',
+    };
+  }
+  if (status >= 300 && status < 400) {
+    return {
+      ...base,
+      code: 'redirect_not_followed',
+      message: `HTTP ${status}: redirect not followed (credentials are not forwarded).`,
+      hint: 'Use the final endpoint URL directly; the probe does not follow redirects to avoid forwarding headers to another origin.',
     };
   }
   if (status === 401) {
@@ -513,6 +528,7 @@ async function postJson({ fetchImpl, url, headers, body, timeoutMs, stage, hadAu
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
+      redirect: 'manual',
       signal: controller.signal,
     });
     const text = await response.text();
@@ -607,6 +623,9 @@ async function probeMcpInternal({
 } = {}) {
   const started = Date.now();
   const parsedUrl = validateProbeUrl(url);
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new ProbeInputError('timeoutMs must be a positive finite number.');
+  }
   if (typeof fetchImpl !== 'function') {
     throw new ProbeInputError('No fetch implementation available (Node 20+ is required).');
   }
@@ -618,6 +637,7 @@ async function probeMcpInternal({
   for (const [name, value] of Object.entries(headers)) {
     if (!HEADER_NAME_RE.test(name)) throw new ProbeInputError(`Invalid header name ${JSON.stringify(name)}.`);
     if (typeof value !== 'string' || /[\r\n]/.test(value)) throw new ProbeInputError(`Invalid value for header ${JSON.stringify(name)}.`);
+    if (HEADER_CONTROL_RE.test(value)) throw new ProbeInputError(`Header ${JSON.stringify(name)} contains invalid control characters.`);
     const lowerName = name.toLowerCase();
     if (seenHeaderNames.has(lowerName)) {
       throw new ProbeInputError(`Header ${JSON.stringify(name)} duplicates another header ignoring case.`);
@@ -629,7 +649,7 @@ async function probeMcpInternal({
     cleanHeaders[name] = value;
   }
   const secrets = collectSecrets(cleanHeaders, parsedUrl);
-  const hadAuth = Object.keys(cleanHeaders).some((name) => /^authorization$/i.test(name)) || Object.keys(cleanHeaders).some((name) => /^x-api-key$/i.test(name));
+  const hadAuth = Object.keys(cleanHeaders).some((name) => AUTH_HEADER_RE.test(name));
   const headerNames = Object.keys(cleanHeaders);
   const result = {
     schemaVersion: 1,

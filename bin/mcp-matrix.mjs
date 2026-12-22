@@ -141,11 +141,12 @@ function resolveClientForInput({ client, fileName, content }) {
 }
 
 function cmdMatrix(argv) {
-  const { flags } = parseArgs(argv, { booleans: ['json', 'help'] });
+  const { flags, positional } = parseArgs(argv, { booleans: ['json', 'help'] });
   if (flags.help) {
     process.stdout.write(renderMatrixTable() + '\n');
     return 0;
   }
+  if (positional.length) throw new UsageError('matrix does not accept positional arguments.');
   if (flags.json) {
     process.stdout.write(`${JSON.stringify({
       schemaVersion: 1,
@@ -271,7 +272,7 @@ function printProbeHuman(result) {
 }
 
 async function cmdProbe(argv) {
-  const { flags } = parseArgs(argv, {
+  const { flags, positional } = parseArgs(argv, {
     booleans: ['json', 'help'],
     values: ['url', 'client', 'file', 'server', 'timeout'],
     multi: ['header'],
@@ -280,6 +281,7 @@ async function cmdProbe(argv) {
     process.stdout.write('Usage: mcp-matrix probe --url <url> [--header "Name: Value"]... [--timeout <ms>] [--json]\n       mcp-matrix probe --client <id|auto> --file <file|-> [--server <name>] [--header "Name: Value"]... [--timeout <ms>] [--json]\n');
     return 0;
   }
+  if (positional.length) throw new UsageError('probe does not accept positional arguments.');
   if (flags.url && flags.file) throw new UsageError('Use either --url or --file, not both.');
   if (!flags.url && !flags.file) throw new UsageError('probe requires --url <url> or --file <path> --client <id>.');
   let timeoutMs = 15000;

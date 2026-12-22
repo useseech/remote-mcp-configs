@@ -124,6 +124,12 @@ test('Codex validates TOML auth fields and catches token-in-env naming mistakes'
   assert.equal(envHeaders.valid, true);
   assert.deepEqual(envHeaders.servers[0].envHttpHeaders, { 'X-Api-Key': 'API_KEY' });
   assert.equal(envHeaders.servers[0].disabled, true);
+  const protoEnvHeaders = validate('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nenv_http_headers = { "__proto__" = "PROTO_TOKEN" }\n', 'config.toml');
+  assert.equal(protoEnvHeaders.valid, true);
+  assert.equal(Object.getPrototypeOf(protoEnvHeaders.servers[0].envHttpHeaders), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoEnvHeaders.servers[0].envHttpHeaders, '__proto__'), true);
+  assert.equal(protoEnvHeaders.servers[0].envHttpHeaders.__proto__, 'PROTO_TOKEN');
+  assert.equal(Object.prototype.PROTO_TOKEN, undefined);
 });
 
 test('VS Code supports editor and portable schemas and checks input references', () => {
@@ -267,6 +273,7 @@ test('header validation rejects whitespace/injection/case duplicates and warns o
   assertError('claude-code', claude({ Authorization: 'Bearer x', authorization: 'Bearer y' }), 'duplicate_header_name');
   assertError('claude-code', claude({ 'Bad Header': 'x' }), 'invalid_header_name');
   assertError('claude-code', claude({ Authorization: 42 }), 'invalid_header_value');
+  assertError('claude-code', claude({ 'X-Test': 'a\u0000b' }), 'invalid_header_value');
   const literal = validate('claude-code', claude({ Authorization: 'Bearer abc123' }));
   assert.equal(literal.valid, true);
   assert.ok(hasCode(literal.warnings, 'literal_auth_header'));
@@ -288,11 +295,14 @@ test('URL validation rejects insecure HTTP, credentials and whitespace and warns
   assertError('cursor', cursor(' https://example.com/mcp '), 'url_whitespace');
   assertError('cursor', cursor('not a url'), 'invalid_url');
   assertError('cursor', cursor('ftp://example.com/mcp'), 'unsupported_scheme');
+  assertError('cursor', cursor('https://example.com/a\nb'), 'invalid_url');
   const secret = validate('cursor', json({ mcpServers: { x: { url: 'https://example.com/mcp?token=abc' } } }));
   assert.equal(secret.valid, true);
   assert.ok(hasCode(secret.warnings, 'secret_in_url'));
   assert.equal(secret.servers[0].url, 'https://example.com/mcp');
   assert.equal(JSON.stringify(secret).includes('token=abc'), false);
+  const signed = validate('cursor', json({ mcpServers: { x: { url: 'https://example.com/mcp?signature=abc' } } }));
+  assert.ok(hasCode(signed.warnings, 'secret_in_url'));
   const malformed = validate('cursor', cursor('ht!tp://super-secret-value'));
   assert.equal(malformed.valid, false);
   assert.equal(JSON.stringify(malformed).includes('super-secret-value'), false);
@@ -304,6 +314,8 @@ test('header env syntax warnings match each client', () => {
   assert.ok(hasCode(claude.warnings, 'env_syntax'));
   const opencode = validate('opencode', json({ mcp: { servers: { x: { type: 'remote', url: 'https://a.example/mcp', oauth: false, headers: { Authorization: 'Bearer $TOKEN' } } } } }));
   assert.ok(hasCode(opencode.warnings, 'env_syntax'));
+  const opencodeCurrency = validate('opencode', json({ mcp: { servers: { x: { type: 'remote', url: 'https://a.example/mcp', oauth: false, headers: { Authorization: 'Bearer $100' } } } } }));
+  assert.equal(hasCode(opencodeCurrency.warnings, 'env_syntax'), false);
   const gemini = validate('gemini', json({ mcpServers: { x: { httpUrl: 'https://a.example/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } } }));
   assert.ok(hasCode(gemini.warnings, 'env_syntax'));
   const editor = validate('vscode', json({ servers: { x: { type: 'http', url: 'https://a.example/mcp', headers: { Authorization: 'Bearer ${TOKEN}' } } } }));
@@ -314,6 +326,23 @@ test('header env syntax warnings match each client', () => {
   assert.ok(hasCode(windsurf.warnings, 'env_syntax'));
   const cline = validate('cline', json({ mcpServers: { x: { type: 'streamableHttp', url: 'https://a.example/mcp', headers: { Authorization: 'Bearer ${env:TOKEN}' } } } }));
   assert.ok(hasCode(cline.warnings, 'env_syntax'));
+  const xAuth = validate('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', headers: { 'X-Auth': 'literal-secret' } } } }));
+  assert.ok(hasCode(xAuth.warnings, 'literal_auth_header'));
+});
+
+test('invalid field values are not echoed back in validation output', () => {
+  const secret = 'super-secret-invalid-type-98765';
+  for (const [client, content] of [
+    ['claude-code', { mcpServers: { x: { type: secret, url: 'https://a.example/mcp' } } }],
+    ['vscode', { servers: { x: { type: secret, url: 'https://a.example/mcp' } } }],
+    ['cline', { mcpServers: { x: { type: secret, url: 'https://a.example/mcp' } } }],
+    ['opencode', { mcp: { servers: { x: { type: secret, url: 'https://a.example/mcp' } } } }],
+    ['gemini', { mcpServers: { x: { httpUrl: 'https://a.example/mcp', type: secret } } }],
+  ]) {
+    const result = validate(client, json(content));
+    assert.equal(result.valid, false, client);
+    assert.equal(JSON.stringify(result).includes(secret), false, client);
+  }
 });
 
 test('unknown keys are reported as warnings instead of being silently accepted', () => {

@@ -3,8 +3,9 @@ import { ConfigParseError, parseJsonc } from './jsonc.mjs';
 import { parseToml } from './toml.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SENSITIVE_HEADER_RE = /authorization|api[-_]?key|token|secret|cookie|password|credential/i;
+const SENSITIVE_HEADER_RE = /(?:^|[-_])(?:authorization|authentication|auth|api[-_]?key|key|token|secret|cookie|password|passcode|credential|session)(?:$|[-_])/i;
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -88,6 +89,10 @@ function validateHeaders(ctx, headers, path, { variant, inputIds } = {}) {
       ctx.error('header_injection', valuePath, `Header "${name}" contains a line break.`);
       continue;
     }
+    if (HEADER_CONTROL_RE.test(value)) {
+      ctx.error('invalid_header_value', valuePath, `Header "${name}" contains invalid control characters.`);
+      continue;
+    }
     if (value !== value.trim()) {
       ctx.error(
         'header_whitespace',
@@ -134,7 +139,7 @@ function checkHeaderEnvSyntax(ctx, value, path, headerName, { variant, inputIds 
       ctx.warn('env_syntax', path, 'Claude Code uses ${NAME} or ${NAME:-default}, not ${env:NAME} or bare $NAME.');
     }
   } else if (id === 'opencode') {
-    if (/\$/.test(value) || unsupported([/\{env:[A-Za-z_][A-Za-z0-9_]*\}/g])) {
+    if (/\$\{?[A-Za-z_]/.test(value) || unsupported([/\{env:[A-Za-z_][A-Za-z0-9_]*\}/g])) {
       ctx.warn(
         'env_syntax',
         path,
@@ -256,7 +261,7 @@ function validateParsedUrl(ctx, parsed, path) {
     ctx.warn('url_fragment', path, 'URL contains a fragment; fragments are not sent in HTTP requests.');
   }
   for (const [key, paramValue] of parsed.searchParams) {
-    if (/(token|key|secret|auth|password|passcode)/i.test(key) && paramValue) {
+    if (/(token|key|secret|auth|password|passcode|signature|sig|credential)/i.test(key) && paramValue) {
       ctx.warn('secret_in_url', path, 'URL query appears to carry a credential; query strings leak into logs and history.');
       break;
     }
@@ -274,6 +279,10 @@ function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
   }
   if (value !== value.trim()) {
     ctx.error('url_whitespace', path, 'URL has leading or trailing whitespace.');
+  }
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    ctx.error('invalid_url', path, 'URL contains control characters (value omitted to avoid echoing secrets).');
+    return null;
   }
   if (isSupportedUrlTemplate(value, ctx.client.id, variant)) {
     if (ctx.client.id === 'vscode' && variant !== 'portable') {
@@ -416,7 +425,7 @@ function validateCursor(root, ctx) {
       return;
     }
     if (hasOwn(entry, 'type') && !['http', 'streamableHttp', 'streamable-http'].includes(entry.type)) {
-      ctx.error('invalid_type', displayPath(path, 'type'), `Cursor entry type must be "http" when present; got ${JSON.stringify(entry.type)}.`);
+      ctx.error('invalid_type', displayPath(path, 'type'), 'Cursor entry type must be "http" when present; invalid value omitted.');
     }
     checkUnknownKeys(ctx, entry, allowed, path);
     registerServer(ctx, {
@@ -460,7 +469,7 @@ function validateClaudeCode(root, ctx) {
     } else if (entry.type === 'sse' || entry.type === 'ws' || entry.type === 'stdio' || entry.type === 'sdk') {
       ctx.error('unsupported_transport', displayPath(path, 'type'), `Transport ${JSON.stringify(entry.type)} is not Streamable HTTP.`);
     } else if (!['http', 'streamable-http'].includes(entry.type)) {
-      ctx.error('invalid_type', displayPath(path, 'type'), `Unknown type ${JSON.stringify(entry.type)}; expected "http" or "streamable-http".`);
+      ctx.error('invalid_type', displayPath(path, 'type'), 'Unknown type; expected "http" or "streamable-http" (value omitted).');
     }
     if (!hasOwn(entry, 'url')) {
       if (!hasOwn(entry, 'serverUrl') && !hasOwn(entry, 'httpUrl')) {
@@ -559,8 +568,13 @@ function validateCodex(root, ctx) {
           }
           if (typeof envName !== 'string' || !ENV_NAME_RE.test(envName)) {
             ctx.error('invalid_env_var_name', displayPath(displayPath(path, 'env_http_headers'), headerName), 'Value must be an environment variable name.');
-          } else if (envName) {
-            envHttpHeaders[headerName] = envName;
+          } else {
+            Object.defineProperty(envHttpHeaders, headerName, {
+              value: envName,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
           }
         }
       }
@@ -568,7 +582,7 @@ function validateCodex(root, ctx) {
     if (bearerTokenEnvVar && isObject(entry.http_headers)) {
       const hasAuth = Object.keys(entry.http_headers).some((key) => /^authorization$/i.test(key));
       if (hasAuth) {
-        ctx.warn('redundant_auth', path, 'Both bearer_token_env_var and an Authorization http_header are configured; explicit bearer handling takes precedence.');
+        ctx.warn('redundant_auth', path, 'Both bearer_token_env_var and an Authorization http_header are configured; remove one to avoid ambiguous authentication.');
       }
     }
     registerServer(ctx, {
@@ -655,7 +669,7 @@ function validateVscode(root, ctx) {
     } else if (entry.type === 'sse') {
       ctx.error('unsupported_transport', displayPath(path, 'type'), 'SSE is not Streamable HTTP; use "type": "http" for a Streamable HTTP endpoint.');
     } else if (entry.type !== 'http') {
-      ctx.error('invalid_type', displayPath(path, 'type'), `Expected "type": "http"; got ${JSON.stringify(entry.type)}.`);
+      ctx.error('invalid_type', displayPath(path, 'type'), 'Expected "type": "http" (invalid value omitted).');
     }
     if ([...editorOnly].some((key) => hasOwn(entry, key))) {
       ctx.warn('editor_only_field', path, 'Editor-only fields (envFile/dev/sandboxEnabled/sandbox) do not apply to remote HTTP servers or portable configs.');
@@ -757,7 +771,7 @@ function validateCline(root, ctx) {
         ctx.error(
           'invalid_type',
           displayPath(transportPath, 'type'),
-          `Nested transport.type must be "streamableHttp"; got ${JSON.stringify(transport.type)}.`,
+          'Nested transport.type must be "streamableHttp" (value omitted).',
           'Cline uses camelCase "streamableHttp"; omitted type defaults to legacy SSE.',
         );
       }
@@ -802,7 +816,7 @@ function validateCline(root, ctx) {
       ctx.error(
         'invalid_type',
         displayPath(path, 'type'),
-        `Cline expects "streamableHttp" (camelCase); got ${JSON.stringify(entry.type)}.`,
+        'Cline expects "streamableHttp" (camelCase); invalid value omitted.',
         'Roo Code uses "streamable-http"; Cline docs use "streamableHttp".',
       );
     }
@@ -859,7 +873,7 @@ function validateOpencode(root, ctx) {
     if (!hasOwn(entry, 'type')) {
       ctx.error('missing_type', path, 'OpenCode V2 remote servers require "type": "remote".');
     } else if (entry.type !== 'remote') {
-      ctx.error('invalid_type', displayPath(path, 'type'), `OpenCode V2 expects "type": "remote"; got ${JSON.stringify(entry.type)}.`);
+      ctx.error('invalid_type', displayPath(path, 'type'), 'OpenCode V2 expects "type": "remote" (invalid value omitted).');
     }
     checkUrlAliases(ctx, entry, path, {
       allowedKeys: allowed,
@@ -957,7 +971,7 @@ function validateGemini(root, ctx) {
     let variant;
     if (hasHttpUrl) {
       if (hasOwn(entry, 'type') && entry.type !== 'http') {
-        ctx.error('invalid_type', displayPath(path, 'type'), `When httpUrl is used, type must be "http" if present; got ${JSON.stringify(entry.type)}.`);
+        ctx.error('invalid_type', displayPath(path, 'type'), 'When httpUrl is used, type must be "http" if present (invalid value omitted).');
       }
       urlKey = 'httpUrl';
       variant = 'httpUrl';

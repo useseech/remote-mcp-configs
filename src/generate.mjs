@@ -22,6 +22,9 @@ function validateUrl(url) {
   if (url !== url.trim()) {
     throw new TypeError('URL must not have leading or trailing whitespace.');
   }
+  if (/[\u0000-\u001f\u007f]/.test(url)) {
+    throw new TypeError('URL must not contain control characters.');
+  }
   let parsed;
   try {
     parsed = new URL(url);

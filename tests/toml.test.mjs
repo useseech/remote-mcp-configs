@@ -75,4 +75,15 @@ test('parseToml rejects malformed input cleanly', () => {
     () => parseToml('secret = bare-super-secret-value\n'),
     (error) => error.code === 'parse_error' && !error.message.includes('bare-super-secret-value'),
   );
+  const numbers = parseToml('a = 1_000\nb = 1.5e-2\nc = -0\n');
+  assert.equal(numbers.a, 1000);
+  assert.equal(numbers.b, 0.015);
+  assert.ok(Object.is(numbers.c, -0));
+  for (const invalid of ['x = 01\n', 'x = 1__2\n', 'x = 1_\n', 'x = 00.5\n']) {
+    assert.throws(() => parseToml(invalid), (error) => error.code === 'parse_error', invalid.trim());
+  }
+  assert.throws(
+    () => parseToml('x = ' + '['.repeat(300) + ']'.repeat(300)),
+    (error) => error.code === 'nesting_too_deep',
+  );
 });

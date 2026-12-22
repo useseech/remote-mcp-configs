@@ -19,6 +19,8 @@ export function parseJsonc(input, { fileName = '<input>' } = {}) {
     throw new TypeError('parseJsonc expects a string');
   }
   const source = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+  const maxDepth = 256;
+  let depth = 0;
   let index = 0;
 
   function position(offset = index) {
@@ -246,8 +248,20 @@ export function parseJsonc(input, { fileName = '<input>' } = {}) {
     if (ch === undefined) {
       fail('Unexpected end of input', { path });
     }
-    if (ch === '{') return parseObject(path);
-    if (ch === '[') return parseArray(path);
+    if (ch === '{') {
+      depth += 1;
+      if (depth > maxDepth) fail('Maximum nesting depth exceeded', { code: 'nesting_too_deep', path });
+      const value = parseObject(path);
+      depth -= 1;
+      return value;
+    }
+    if (ch === '[') {
+      depth += 1;
+      if (depth > maxDepth) fail('Maximum nesting depth exceeded', { code: 'nesting_too_deep', path });
+      const value = parseArray(path);
+      depth -= 1;
+      return value;
+    }
     if (ch === '"') return parseString(path);
     if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber(path);
     if (source.startsWith('true', index)) {

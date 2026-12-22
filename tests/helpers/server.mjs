@@ -95,6 +95,21 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       res.end(`bad request ${req.url || ''}`);
       return;
     }
+    if (urlPath === '/echo-custom') {
+      const query = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+      res.writeHead(401, {
+        'content-type': 'text/plain; charset=utf-8',
+        'www-authenticate': 'Bearer realm="Echo"',
+      });
+      res.end(`custom=${req.headers['x-custom-secret'] || ''} query=${query.get('q') || ''}`);
+      return;
+    }
+    if (urlPath === '/redirect') {
+      const target = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('to') || '/mcp';
+      res.writeHead(302, { location: target });
+      res.end();
+      return;
+    }
     if (urlPath === '/challenge') {
       const html = '<!doctype html><html><head><title>Just a moment...</title></head><body>Cloudflare challenge-platform</body></html>';
       res.writeHead(403, {

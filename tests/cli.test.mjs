@@ -173,6 +173,8 @@ test('generate validates input and produces schema-correct output', () => {
   assert.equal(badEnv.status, 2);
   const badClient = runCli(['generate', '--client', 'nope']);
   assert.equal(badClient.status, 2);
+  const controlUrl = runCli(['generate', '--client', 'cursor', '--url', 'https://mcp.example.com/a\nb']);
+  assert.equal(controlUrl.status, 2);
 });
 
 test('sync --check verifies templates and README blocks', () => {
@@ -275,6 +277,8 @@ test('probe CLI rejects bad usage with exit code 2', async () => {
     ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'broken'],
     ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'Accept: text/html'],
     ['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'Authorization: Bearer abc '],
+    ['probe', '--url', 'https://mcp.example.com/mcp', 'extra'],
+    ['matrix', 'extra'],
   ];
   for (const args of cases) {
     const run = await runCliAsync(args);

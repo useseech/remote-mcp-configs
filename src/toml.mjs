@@ -11,6 +11,8 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     throw new TypeError('parseToml expects a string');
   }
   const source = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+  const maxDepth = 256;
+  let depth = 0;
   let index = 0;
 
   function position(offset = index) {
@@ -246,8 +248,8 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     if (!token) fail('Expected a value', { path });
     if (token === 'true') return true;
     if (token === 'false') return false;
-    if (/^[+-]?(?:0|[1-9]\d*)(?:_\d+)*$/.test(token)) return Number(token.replace(/_/g, ''));
-    if (/^[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)$/.test(token)) return Number(token.replace(/_/g, ''));
+    if (/^[+-]?(?:0|[1-9](?:_?\d)*)$/.test(token)) return Number(token.replace(/_/g, ''));
+    if (/^[+-]?(?:0|[1-9](?:_?\d)*)(?:(?:\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*)$/.test(token)) return Number(token.replace(/_/g, ''));
     if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(token)) return token;
     fail('Unsupported bare TOML value (strings must be quoted; value omitted to avoid echoing secrets)', { path, offset: start });
   }
@@ -256,8 +258,13 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     const ch = source[index];
     if (ch === '"') return parseBasicString(path);
     if (ch === "'") return parseLiteralString(path);
-    if (ch === '[') return parseArray(path);
-    if (ch === '{') return parseInlineTable(path);
+    if (ch === '[' || ch === '{') {
+      depth += 1;
+      if (depth > maxDepth) fail('Maximum nesting depth exceeded', { code: 'nesting_too_deep', path });
+      const value = ch === '[' ? parseArray(path) : parseInlineTable(path);
+      depth -= 1;
+      return value;
+    }
     return parseBareValue(path);
   }
 

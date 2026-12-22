@@ -93,6 +93,13 @@ test('probe reports auth_required, auth_rejected and succeeds with the right hea
   } finally {
     await server.close();
   }
+  const xAuth = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    headers: { 'X-Auth': 'custom-auth-token' },
+    fetchImpl: async () => new Response('nope', { status: 401, headers: { 'content-type': 'text/plain' } }),
+  });
+  assert.equal(xAuth.error.code, 'auth_rejected');
+  assert.equal(xAuth.authHeaderSent, true);
 });
 
 test('probe omits query strings from reported URLs so URL-carried secrets do not leak', async () => {
@@ -172,6 +179,55 @@ test('redaction never changes fixed probe status codes', async () => {
     assert.equal(result.error.code, 'auth_rejected');
     assert.equal(result.error.stage, 'initialize');
     assert.equal(result.error.hint, 'Check the token/header value and its expiry.');
+  } finally {
+    await server.close();
+  }
+});
+
+test('probe does not follow redirects and never forwards headers across origins', async () => {
+  const target = await startMockMcpServer();
+  const source = await startMockMcpServer();
+  try {
+    const result = await probeMcp({
+      url: `${source.base}/redirect?to=${encodeURIComponent(target.url)}`,
+      headers: { Authorization: 'Bearer redirect-secret-12345', 'X-Api-Key': 'redirect-api-key-12345' },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'redirect_not_followed');
+    assert.equal(result.error.httpStatus, 302);
+    assert.equal(source.requests.length, 1);
+    assert.equal(target.requests.length, 0);
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes('redirect-secret-12345'), false);
+    assert.equal(serialized.includes('redirect-api-key-12345'), false);
+  } finally {
+    await source.close();
+    await target.close();
+  }
+});
+
+test('probe scrubs all sent header/query values and URL path echoes', async () => {
+  const server = await startMockMcpServer();
+  try {
+    const headerSecret = 'custom-header-secret-12345';
+    const querySecret = 'general-query-secret-12345';
+    const result = await probeMcp({
+      url: `${server.base}/echo-custom?q=${querySecret}`,
+      headers: { 'X-Custom-Secret': headerSecret },
+    });
+    assert.equal(result.ok, false);
+    const serialized = JSON.stringify(result);
+    assert.equal(serialized.includes(headerSecret), false);
+    assert.equal(serialized.includes(querySecret), false);
+    assert.match(result.error.message, /<redacted>/);
+
+    const pathSecret = 'path-secret-12345';
+    const pathResult = await probeMcp({
+      url: `${server.base}/${pathSecret}/mcp`,
+      headers: { Authorization: `Bearer ${pathSecret}` },
+    });
+    assert.equal(pathResult.ok, false);
+    assert.equal(JSON.stringify(pathResult).includes(pathSecret), false);
   } finally {
     await server.close();
   }
@@ -300,11 +356,19 @@ test('probe marks truncated pagination and enforces tool/page limits', async () 
   }
 });
 
-test('probe rejects duplicate/reserved headers and missing input with explicit errors', async () => {
+test('probe rejects duplicate/reserved headers, control characters and missing input with explicit errors', async () => {
   await assert.rejects(() => probeMcp(), (error) => error instanceof ProbeInputError && /URL must be/.test(error.message));
   await assert.rejects(
     () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: null }),
     (error) => error instanceof ProbeInputError && /headers must be/.test(error.message),
+  );
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { 'X-Test': 'a\u0000b' } }),
+    (error) => error instanceof ProbeInputError && /control characters/.test(error.message),
+  );
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', timeoutMs: 0 }),
+    (error) => error instanceof ProbeInputError && /timeoutMs/.test(error.message),
   );
   await assert.rejects(
     () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { Authorization: 'Bearer aaa', authorization: 'Bearer bbb' } }),
@@ -329,6 +393,9 @@ test('header parsing, URL validation and template resolution fail explicitly on 
   assert.throws(() => parseHeaderArg('no-separator'), ProbeInputError);
   assert.throws(() => parseHeaderArg('Bad Name: x'), ProbeInputError);
   assert.throws(() => parseHeaderArg('X-Test: a\r\nb'), ProbeInputError);
+  assert.throws(() => parseHeaderArg('Authorization\r\n: Bearer x'), ProbeInputError);
+  assert.throws(() => parseHeaderArg('X-Test:\r\nInjected: 1'), ProbeInputError);
+  assert.throws(() => parseHeaderArg('X-Test: value\u0000x'), ProbeInputError);
   try {
     parseHeaderArg('Authorization Bearer super-secret-token');
     assert.fail('expected malformed header to throw');
@@ -343,6 +410,7 @@ test('header parsing, URL validation and template resolution fail explicitly on 
   assert.throws(() => validateProbeUrl(' https://mcp.example.com/mcp'), ProbeInputError);
   assert.throws(() => validateProbeUrl('https://user:pass@example.com/mcp'), ProbeInputError);
   assert.throws(() => validateProbeUrl('not-a-url'), ProbeInputError);
+  assert.throws(() => validateProbeUrl('https://mcp.example.com/a\nb'), ProbeInputError);
   try {
     validateProbeUrl('ht!tp://super-secret-url-token');
     assert.fail('expected malformed URL to throw');

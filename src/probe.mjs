@@ -4,12 +4,17 @@ import { parseToml } from './toml.mjs';
 import { validateConfig } from './validate.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const HEADER_NON_LATIN1_RE = /[^\u0000-\u00ff]/;
 const AUTH_HEADER_RE = /(?:^|[-_])(?:authorization|authentication|auth|api[-_]?key|key|token|secret|cookie|password|passcode|credential|session)(?:$|[-_])/i;
 const RESERVED_PROBE_HEADERS = new Set(['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version']);
+const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
+const CONTROL_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
 const MAX_TOOLS = 1000;
 const MAX_PAGES = 20;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 export class ProbeInputError extends Error {
   constructor(message) {
@@ -81,6 +86,9 @@ export function parseHeaderArg(input) {
   }
   if (/[\r\n]/.test(value)) {
     throw new ProbeInputError(`Header ${JSON.stringify(name)} must not contain a line break.`);
+  }
+  if (HEADER_NON_LATIN1_RE.test(value)) {
+    throw new ProbeInputError(`Header ${JSON.stringify(name)} contains characters outside the ISO-8859-1 HTTP header range.`);
   }
   if (value !== value.trim()) {
     throw new ProbeInputError(`Header ${JSON.stringify(name)} must not have leading or trailing whitespace.`);
@@ -300,26 +308,39 @@ function redactSensitiveText(text, secrets = []) {
   return output.replace(/Bearer\s+(?!(?:token|required|authentication|auth)\b)[A-Za-z0-9._~+\/-]{6,}/gi, 'Bearer <redacted>');
 }
 
+function sanitizeControlText(text) {
+  const escapes = { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\b': '\\b', '\f': '\\f' };
+  return String(text ?? '').replace(CONTROL_TEXT_RE, (ch) => (
+    escapes[ch] ?? `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  ));
+}
+
 function redactBodySnippet(text, secrets = []) {
   return redactSensitiveText(text, secrets)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 240);
 }
 
-function scrubValue(value, secrets, { scrubKeys = false } = {}) {
-  if (typeof value === 'string') return redactSensitiveText(value, secrets);
+const MAX_SCRUB_DEPTH = 64;
+
+function scrubValue(value, secrets, { scrubKeys = false, depth = 0 } = {}) {
+  if (typeof value === 'string') return sanitizeControlText(redactSensitiveText(value, secrets));
   if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') {
     return secrets.includes(String(value)) ? '<redacted>' : value;
   }
-  if (Array.isArray(value)) return value.map((item) => scrubValue(item, secrets, { scrubKeys }));
+  if (Array.isArray(value)) {
+    if (depth >= MAX_SCRUB_DEPTH) return '<truncated>';
+    return value.map((item) => scrubValue(item, secrets, { scrubKeys, depth: depth + 1 }));
+  }
   if (isObject(value)) {
+    if (depth >= MAX_SCRUB_DEPTH) return '<truncated>';
     const output = {};
     for (const [key, item] of Object.entries(value)) {
-      const cleanKey = scrubKeys ? redactSensitiveText(key, secrets) : key;
+      const cleanKey = scrubKeys ? sanitizeControlText(redactSensitiveText(key, secrets)) : sanitizeControlText(key);
       Object.defineProperty(output, cleanKey, {
-        value: scrubValue(item, secrets, { scrubKeys }),
+        value: scrubValue(item, secrets, { scrubKeys, depth: depth + 1 }),
         enumerable: true,
         configurable: true,
         writable: true,
@@ -331,7 +352,9 @@ function scrubValue(value, secrets, { scrubKeys = false } = {}) {
 }
 
 function scrubProbeResult(result, secrets) {
-  const text = (value) => (typeof value === 'string' ? redactSensitiveText(value, secrets) : value);
+  const text = (value) => (
+    typeof value === 'string' ? sanitizeControlText(redactSensitiveText(value, secrets)) : value
+  );
   const summary = result.toolsList?.summary;
   return {
     ...result,
@@ -353,7 +376,11 @@ function scrubProbeResult(result, secrets) {
       summary: summary ? {
         ...summary,
         issues: Array.isArray(summary.issues)
-          ? summary.issues.map((issue) => ({ ...issue, tool: text(issue.tool) }))
+          ? summary.issues.map((issue) => ({
+            ...issue,
+            tool: text(issue.tool),
+            message: text(issue.message),
+          }))
           : summary.issues,
       } : summary,
     } : null,
@@ -474,16 +501,18 @@ function parseSseMessages(text) {
 
 function parseRpcResponse({ status, headers, body }, secrets = []) {
   const contentType = (headers.get('content-type') || '').toLowerCase();
+  const text = body.charCodeAt(0) === 0xfeff ? body.slice(1) : body;
   if (contentType.includes('text/event-stream')) {
-    const messages = parseSseMessages(body);
+    const messages = parseSseMessages(text);
     if (!messages.length) {
       return { error: { code: 'invalid_mcp_response', message: 'SSE response contained no JSON-RPC message.' } };
     }
     return { messages };
   }
-  if (contentType.includes('application/json') || body.trim().startsWith('{')) {
+  const trimmed = text.trim();
+  if (contentType.includes('application/json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
-      const parsed = JSON.parse(body);
+      const parsed = JSON.parse(text);
       return { messages: Array.isArray(parsed) ? parsed : [parsed] };
     } catch (error) {
       return {
@@ -510,6 +539,33 @@ function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key);
 }
 
+async function readResponseText(response, limitBytes) {
+  const reader = response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > limitBytes) return { tooLarge: true };
+    return { text };
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > limitBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return { text: new TextDecoder('utf-8').decode(Buffer.concat(chunks, total)) };
+}
+
 async function postJson({ fetchImpl, url, headers, body, timeoutMs, stage, hadAuth }) {
   const controller = new AbortController();
   let timedOut = false;
@@ -531,7 +587,20 @@ async function postJson({ fetchImpl, url, headers, body, timeoutMs, stage, hadAu
       redirect: 'manual',
       signal: controller.signal,
     });
-    const text = await response.text();
+    const bodyResult = await readResponseText(response, MAX_RESPONSE_BYTES);
+    if (bodyResult.tooLarge) {
+      return {
+        ok: false,
+        stage,
+        error: {
+          code: 'response_too_large',
+          stage,
+          message: `Response body exceeded the ${MAX_RESPONSE_BYTES}-byte probe limit.`,
+          httpStatus: response.status,
+        },
+      };
+    }
+    const text = bodyResult.text;
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
     return {
       ok: true,
@@ -576,15 +645,18 @@ function summarizeTools(tools) {
   const addIssue = (tool, message) => {
     if (summary.issues.length < 20) summary.issues.push({ tool, message });
   };
+  const countMissingAnnotations = () => {
+    summary.missingAnnotations += 1;
+    for (const field of fields) summary[field].missing += 1;
+  };
   for (const tool of tools) {
-    if (!isObject(tool) || typeof tool.name !== 'string') {
-      addIssue(String(tool?.name ?? '(unnamed)'), 'Tool entry has no string name.');
-      continue;
-    }
-    if (!hasOwn(tool, 'annotations')) {
-      summary.missingAnnotations += 1;
-      for (const field of fields) summary[field].missing += 1;
-      addIssue(tool.name, 'annotations object is missing.');
+    const toolObject = isObject(tool);
+    const hasName = toolObject && typeof tool.name === 'string';
+    const displayName = hasName ? tool.name : String(toolObject ? (tool.name ?? '(unnamed)') : '(unnamed)');
+    if (!hasName) addIssue(displayName, 'Tool entry has no string name.');
+    if (!toolObject || !hasOwn(tool, 'annotations')) {
+      countMissingAnnotations();
+      if (hasName) addIssue(tool.name, 'annotations object is missing.');
       continue;
     }
     if (!isObject(tool.annotations)) {
@@ -623,8 +695,11 @@ async function probeMcpInternal({
 } = {}) {
   const started = Date.now();
   const parsedUrl = validateProbeUrl(url);
-  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new ProbeInputError('timeoutMs must be a positive finite number.');
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new ProbeInputError(`timeoutMs must be a positive finite number no greater than ${MAX_TIMEOUT_MS}.`);
+  }
+  if (typeof protocolVersion !== 'string' || !VISIBLE_ASCII_RE.test(protocolVersion)) {
+    throw new ProbeInputError('protocolVersion must be a non-empty printable ASCII string.');
   }
   if (typeof fetchImpl !== 'function') {
     throw new ProbeInputError('No fetch implementation available (Node 20+ is required).');
@@ -638,6 +713,8 @@ async function probeMcpInternal({
     if (!HEADER_NAME_RE.test(name)) throw new ProbeInputError(`Invalid header name ${JSON.stringify(name)}.`);
     if (typeof value !== 'string' || /[\r\n]/.test(value)) throw new ProbeInputError(`Invalid value for header ${JSON.stringify(name)}.`);
     if (HEADER_CONTROL_RE.test(value)) throw new ProbeInputError(`Header ${JSON.stringify(name)} contains invalid control characters.`);
+    if (HEADER_NON_LATIN1_RE.test(value)) throw new ProbeInputError(`Header ${JSON.stringify(name)} contains characters outside the ISO-8859-1 HTTP header range.`);
+    if (value !== value.trim()) throw new ProbeInputError(`Header ${JSON.stringify(name)} must not have leading or trailing whitespace.`);
     const lowerName = name.toLowerCase();
     if (seenHeaderNames.has(lowerName)) {
       throw new ProbeInputError(`Header ${JSON.stringify(name)} duplicates another header ignoring case.`);
@@ -676,18 +753,21 @@ async function probeMcpInternal({
       clientInfo: { name: 'remote-mcp-configs', version: VERSION },
     },
   };
+  const observeCloudflare = (response) => {
+    if (isCloudflare(response.headers)) result.cloudflare.detected = true;
+    if (isChallengeResponse(response.status, response.headers, response.body, response.contentType)) {
+      result.cloudflare.challenge = true;
+    }
+  };
   const first = await postJson({ fetchImpl, url: parsedUrl.toString(), headers: cleanHeaders, body: initBody, timeoutMs, stage: 'initialize', hadAuth });
   if (!first.ok) {
     result.error = first.error;
     result.durationMs = Date.now() - started;
     return result;
   }
-  const cfDetected = isCloudflare(first.headers);
-  result.cloudflare.detected = cfDetected;
+  observeCloudflare(first);
+  const cfDetected = result.cloudflare.detected;
   if (first.status < 200 || first.status >= 300) {
-    if (isChallengeResponse(first.status, first.headers, first.body, first.contentType)) {
-      result.cloudflare.challenge = true;
-    }
     result.error = classifyHttpFailure({ stage: 'initialize', status: first.status, headers: first.headers, body: first.body, hadAuth, secrets });
     result.durationMs = Date.now() - started;
     return result;
@@ -731,7 +811,16 @@ async function probeMcpInternal({
     result.durationMs = Date.now() - started;
     return result;
   }
-  const negotiated = typeof initResponse.result.protocolVersion === 'string' ? initResponse.result.protocolVersion : protocolVersion;
+  let negotiated = protocolVersion;
+  if (hasOwn(initResponse.result, 'protocolVersion')) {
+    const serverProtocolVersion = initResponse.result.protocolVersion;
+    if (typeof serverProtocolVersion !== 'string' || !VISIBLE_ASCII_RE.test(serverProtocolVersion)) {
+      result.error = { code: 'invalid_mcp_response', stage: 'initialize', message: 'initialize result protocolVersion must be a non-empty printable ASCII string.' };
+      result.durationMs = Date.now() - started;
+      return result;
+    }
+    negotiated = serverProtocolVersion;
+  }
   const sessionId = first.headers.get('mcp-session-id') || null;
   result.initialize = {
     ok: true,
@@ -753,6 +842,7 @@ async function probeMcpInternal({
     result.durationMs = Date.now() - started;
     return result;
   }
+  observeCloudflare(second);
   if (second.status < 200 || second.status >= 300) {
     result.error = classifyHttpFailure({ stage: 'initialized', status: second.status, headers: second.headers, body: second.body, hadAuth, secrets });
     result.durationMs = Date.now() - started;
@@ -784,6 +874,7 @@ async function probeMcpInternal({
       result.durationMs = Date.now() - started;
       return result;
     }
+    observeCloudflare(pageResponse);
     if (pages === 0) {
       firstToolsStatus = pageResponse.status;
       firstToolsContentType = pageResponse.contentType;

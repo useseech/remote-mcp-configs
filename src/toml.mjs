@@ -211,6 +211,7 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
   function parseInlineTable(path) {
     index += 1; // {
     const result = {};
+    const localKinds = new Map();
     let first = true;
     for (;;) {
       skipInlineSpace();
@@ -237,7 +238,7 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
       index += 1;
       skipInlineSpace();
       const value = parseValue(`${path}.${keyPath.join('.')}`);
-      assignPath(result, keyPath, value, path);
+      assignDottedPath(result, localKinds, [], keyPath, value);
     }
   }
 
@@ -277,45 +278,96 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     });
   }
 
-  function assignPath(target, keyPath, value, path) {
+  const pathKey = (segments) => JSON.stringify(segments);
+
+  function assignDottedPath(target, kinds, prefixPath, keyPath, value) {
     let cursor = target;
     for (let i = 0; i < keyPath.length - 1; i += 1) {
       const segment = keyPath[i];
+      const segmentPath = prefixPath.concat(keyPath.slice(0, i + 1));
+      const segmentKey = pathKey(segmentPath);
       if (!Object.prototype.hasOwnProperty.call(cursor, segment)) {
-        defineOwn(cursor, segment, {});
-      } else if (cursor[segment] === null || typeof cursor[segment] !== 'object' || Array.isArray(cursor[segment])) {
-        fail(`Key "${segment}" is not a table`, { path: [...keyPath.slice(0, i), segment].join('.') });
+        const table = {};
+        defineOwn(cursor, segment, table);
+        kinds.set(segmentKey, 'dotted');
+        cursor = table;
+        continue;
       }
-      cursor = cursor[segment];
+      const existing = cursor[segment];
+      if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) {
+        fail(`Key "${segment}" is not a table`, { path: segmentPath.join('.') });
+      }
+      const kind = kinds.get(segmentKey);
+      if (!kind || kind === 'explicit' || kind === 'inline' || kind === 'value') {
+        fail(`Cannot add dotted key "${keyPath.join('.')}" through table "${segmentPath.join('.')}"`, {
+          code: 'table_conflict',
+          path: segmentPath.join('.'),
+        });
+      }
+      if (kind === 'implicit') kinds.set(segmentKey, 'dotted');
+      cursor = existing;
     }
     const last = keyPath[keyPath.length - 1];
+    const fullPath = prefixPath.concat(keyPath);
     if (Object.prototype.hasOwnProperty.call(cursor, last)) {
       fail(`Duplicate key "${keyPath.join('.')}"`, {
         code: 'duplicate_key',
-        path: [...keyPath.slice(0, -1), last].join('.'),
+        path: fullPath.join('.'),
       });
     }
     defineOwn(cursor, last, value);
+    kinds.set(pathKey(fullPath), value !== null && typeof value === 'object' && !Array.isArray(value) ? 'inline' : 'value');
   }
 
-  function resolveTable(root, keyPath) {
+  function resolveHeaderTable(root, keyPath, headerStart) {
     let cursor = root;
-    for (const segment of keyPath) {
+    for (let i = 0; i < keyPath.length; i += 1) {
+      const segment = keyPath[i];
+      const isLast = i === keyPath.length - 1;
+      const segmentPath = keyPath.slice(0, i + 1);
+      const segmentKey = pathKey(segmentPath);
+      const kind = tableKinds.get(segmentKey);
       if (!Object.prototype.hasOwnProperty.call(cursor, segment)) {
-        defineOwn(cursor, segment, {});
-      } else if (cursor[segment] === null || typeof cursor[segment] !== 'object' || Array.isArray(cursor[segment])) {
+        const table = {};
+        defineOwn(cursor, segment, table);
+        tableKinds.set(segmentKey, isLast ? 'explicit' : 'implicit');
+        cursor = table;
+        continue;
+      }
+      const existing = cursor[segment];
+      if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) {
         fail(`Cannot define table "${keyPath.join('.')}": key "${segment}" is not a table`, {
           code: 'table_conflict',
           path: keyPath.join('.'),
+          offset: headerStart,
         });
       }
-      cursor = cursor[segment];
+      if (kind === 'inline' || kind === 'value') {
+        fail(`Cannot define table "${keyPath.join('.')}": key "${segment}" is an inline table or value`, {
+          code: 'table_conflict',
+          path: keyPath.join('.'),
+          offset: headerStart,
+        });
+      }
+      if (isLast) {
+        if (kind === 'implicit') {
+          tableKinds.set(segmentKey, 'explicit');
+          cursor = existing;
+          continue;
+        }
+        fail(`Duplicate table [${keyPath.join('.')}]`, {
+          code: 'duplicate_table',
+          path: keyPath.join('.'),
+          offset: headerStart,
+        });
+      }
+      cursor = existing;
     }
     return cursor;
   }
 
   const root = {};
-  const definedTables = new Set();
+  const tableKinds = new Map();
   let current = root;
   const currentPath = [];
 
@@ -335,16 +387,7 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
       }
       index += 1;
       expectLineEnd();
-      const tableKey = keyPath.join('\u0000');
-      if (definedTables.has(tableKey)) {
-        fail(`Duplicate table [${keyPath.join('.')}]`, {
-          code: 'duplicate_table',
-          path: keyPath.join('.'),
-          offset: headerStart,
-        });
-      }
-      definedTables.add(tableKey);
-      current = resolveTable(root, keyPath);
+      current = resolveHeaderTable(root, keyPath, headerStart);
       currentPath.length = 0;
       currentPath.push(...keyPath);
       continue;
@@ -357,7 +400,7 @@ export function parseToml(input, { fileName = '<input>' } = {}) {
     index += 1;
     skipInlineSpace();
     const value = parseValue('$');
-    assignPath(current, keyPath, value, currentPath.concat(keyPath).join('.'));
+    assignDottedPath(current, tableKinds, currentPath, keyPath, value);
     expectLineEnd();
   }
 

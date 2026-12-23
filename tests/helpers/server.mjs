@@ -163,7 +163,7 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       if (!res.destroyed && !res.writableEnded) res.end(`"id":1,"result":${JSON.stringify(initializeResult())}}`);
       return;
     }
-    if (!['/mcp', '/sse', '/auth', '/paginated', '/no-tools', '/invalid-annotations', '/endless-pages', '/many-tools', '/echo-key'].includes(urlPath)) {
+    if (!['/mcp', '/sse', '/auth', '/paginated', '/no-tools', '/invalid-annotations', '/endless-pages', '/many-tools', '/echo-key', '/cf-followup', '/inject-human'].includes(urlPath)) {
       res.writeHead(404, { 'content-type': 'text/plain' });
       res.end('not found');
       return;
@@ -225,6 +225,17 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       return;
     }
 
+    if (urlPath === '/cf-followup' && body.method === 'notifications/initialized') {
+      res.writeHead(429, {
+        'content-type': 'text/html; charset=utf-8',
+        server: 'cloudflare',
+        'cf-ray': 'followup-ray',
+        'cf-mitigated': 'challenge',
+      });
+      res.end('<html>Just a moment...</html>');
+      return;
+    }
+
     if (body.method === 'initialize') {
       reply(rpcResult(body.id, initializeResult()), sessionHeaders);
       return;
@@ -235,6 +246,14 @@ export async function startMockMcpServer({ authToken = null } = {}) {
       return;
     }
     if (body.method === 'tools/list') {
+      if (urlPath === '/inject-human') {
+        reply(rpcResult(body.id, {
+          tools: [
+            { name: 'evil\u001b[2J\u001b[31mFORGED\r\nOK https://trusted', annotations: null },
+          ],
+        }), sessionHeaders);
+        return;
+      }
       if (urlPath === '/invalid-annotations') {
         reply(rpcResult(body.id, {
           tools: [

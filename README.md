@@ -66,11 +66,12 @@ It catches:
 - missing or wrong transport types (`http`, `streamableHttp`, `remote`, SSE);
 - legacy V1 config shapes and fields such as `enabled` in OpenCode V2;
 - duplicate JSON keys, including duplicate server names and header names that differ only by case;
-- invalid headers, CR/LF injection, leading/trailing whitespace, and literal credentials;
-- missing VS Code `inputs` entries and `${input:id}` references;
-- malformed JSON/JSONC/TOML and unsafe URLs (embedded credentials, non-HTTPS remote URLs, credential-looking query strings).
+- invalid headers, CR/LF injection, non-Latin-1/control characters, leading/trailing whitespace, case-insensitive duplicate header names (including across Codex `http_headers`/`env_http_headers`), and literal credentials;
+- invalid `disabled` field types and VS Code `inputs` definitions;
+- missing VS Code `inputs` entries and `${input:id}` references, including insecure/credential-bearing static input defaults;
+- malformed JSON/JSONC/TOML (including conflicting TOML dotted/table definitions) and unsafe URLs (embedded credentials, non-HTTPS remote URLs, credential-looking query strings).
 
-Client-documented URL templates such as `${env:NAME}`, `${input:id}`, `{env:NAME}`, `${NAME}`, and `$NAME` are accepted and marked with `urlHasPlaceholder: true` instead of being rejected as invalid URLs. Static parts of a template are still checked for HTTPS, embedded credentials, and credential-looking query parameters.
+Client-documented URL templates such as `${env:NAME}`, `${input:id}`, `{env:NAME}`, `${NAME}`, and `$NAME` are accepted and marked with `urlHasPlaceholder: true` instead of being rejected as invalid URLs. Static parts of a template - including mixed unsupported placeholders, static Claude/VSCode fallback URLs, and static VS Code input defaults - are still checked for HTTPS, embedded credentials, and credential-looking query parameters.
 
 ## Live probe
 
@@ -95,9 +96,9 @@ The probe performs a real MCP handshake (`initialize` → `notifications/initial
 - `initialize` negotiation, server info, session header, and capabilities;
 - `notifications/initialized` status;
 - per-field `ToolAnnotations` counts as `true`, `false`, `missing`, and `invalid`;
-- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `redirect_not_followed`, `rate_limited`, `server_error`, `timeout`, `network_error`, and `invalid_mcp_response`.
+- clear classifications for `auth_required`, `auth_rejected`, `cloudflare_challenge`, `accept_header_rejected`, `wrong_endpoint_or_transport`, `redirect_not_followed`, `rate_limited`, `server_error`, `timeout`, `network_error`, `response_too_large`, and `invalid_mcp_response`.
 
-It sends `Accept: application/json, text/event-stream` on every POST and carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests. It rejects duplicate headers, refuses to let `--header` override the protocol headers it manages, and does not follow redirects so credentials are never forwarded to another origin. Header values are never printed; server error bodies, JSON-RPC error messages, server-provided object keys, sent header/query values, and reflected URL path secrets are scrubbed before output. Reported URLs omit query strings and set `urlHadQuery`.
+It sends `Accept: application/json, text/event-stream` on every POST and carries `MCP-Session-Id` and the negotiated `MCP-Protocol-Version` on follow-up requests. It rejects duplicate headers, refuses to let `--header` override the protocol headers it manages, validates negotiated protocol versions as printable ASCII before sending them as headers, caps each response body at 8 MiB, and does not follow redirects so credentials are never forwarded to another origin. Header values are never printed; server error bodies, JSON-RPC error messages, server-provided object keys, sent header/query values, and known sent secrets reflected in URL path segments are scrubbed before output. Human-readable output and server-derived probe strings escape control characters. Reported URLs omit query strings and set `urlHadQuery`.
 
 ## Client matrix and details
 

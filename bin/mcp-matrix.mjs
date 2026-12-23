@@ -16,6 +16,21 @@ class UsageError extends Error {
   }
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const TERMINAL_ESCAPES = {
+  '\n': '\\n',
+  '\r': '\\r',
+  '\t': '\\t',
+  '\b': '\\b',
+  '\f': '\\f',
+};
+
+function safeTerminal(value) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => (
+    TERMINAL_ESCAPES[ch] ?? `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  ));
+}
+
 function printHelp() {
   process.stdout.write(`mcp-matrix ${VERSION} — remote Streamable HTTP MCP config validator and probe
 
@@ -114,17 +129,17 @@ function displayUrlSafe(url) {
 
 function printValidationHuman(result) {
   const label = result.valid ? 'OK' : 'INVALID';
-  process.stdout.write(`${label} ${result.fileName} [${result.client}] (${result.servers.length} server(s))\n`);
+  process.stdout.write(`${label} ${safeTerminal(result.fileName)} [${safeTerminal(result.client)}] (${result.servers.length} server(s))\n`);
   for (const server of result.servers) {
-    const auth = server.bearerTokenEnvVar ? `bearer env ${server.bearerTokenEnvVar}` : (server.headers.length ? `headers: ${server.headers.join(', ')}` : 'no headers');
-    process.stdout.write(`  server "${server.name}": ${server.transport} ${displayUrlSafe(server.url)} [${server.variant}; ${auth}]\n`);
+    const auth = server.bearerTokenEnvVar ? `bearer env ${safeTerminal(server.bearerTokenEnvVar)}` : (server.headers.length ? `headers: ${server.headers.map(safeTerminal).join(', ')}` : 'no headers');
+    process.stdout.write(`  server "${safeTerminal(server.name)}": ${safeTerminal(server.transport)} ${safeTerminal(displayUrlSafe(server.url))} [${safeTerminal(server.variant)}; ${auth}]\n`);
   }
-  for (const note of result.notes) process.stdout.write(`  note: ${note}\n`);
+  for (const note of result.notes) process.stdout.write(`  note: ${safeTerminal(note)}\n`);
   for (const warning of result.warnings) {
-    process.stdout.write(`  WARN ${warning.code} at ${warning.path}: ${warning.message}${warning.hint ? ` (${warning.hint})` : ''}\n`);
+    process.stdout.write(`  WARN ${safeTerminal(warning.code)} at ${safeTerminal(warning.path)}: ${safeTerminal(warning.message)}${warning.hint ? ` (${safeTerminal(warning.hint)})` : ''}\n`);
   }
   for (const error of result.errors) {
-    process.stdout.write(`  ERROR ${error.code} at ${error.path}: ${error.message}${error.hint ? ` (${error.hint})` : ''}\n`);
+    process.stdout.write(`  ERROR ${safeTerminal(error.code)} at ${safeTerminal(error.path)}: ${safeTerminal(error.message)}${error.hint ? ` (${safeTerminal(error.hint)})` : ''}\n`);
   }
 }
 
@@ -242,8 +257,8 @@ function cmdGenerate(argv) {
 
 function printProbeHuman(result) {
   if (result.ok) {
-    process.stdout.write(`OK ${displayUrlSafe(result.url)}\n`);
-    process.stdout.write(`  initialize: HTTP ${result.initialize.httpStatus}, protocol ${result.initialize.protocolVersion}, session header: ${result.initialize.sessionIdReturned ? 'yes' : 'no'}\n`);
+    process.stdout.write(`OK ${safeTerminal(displayUrlSafe(result.url))}\n`);
+    process.stdout.write(`  initialize: HTTP ${result.initialize.httpStatus}, protocol ${safeTerminal(result.initialize.protocolVersion)}, session header: ${result.initialize.sessionIdReturned ? 'yes' : 'no'}\n`);
     process.stdout.write(`  initialized: HTTP ${result.initialized.httpStatus}\n`);
     const tools = result.toolsList;
     if (tools?.skipped) {
@@ -253,19 +268,19 @@ function printProbeHuman(result) {
       process.stdout.write(`  tools/list: ${s.total} tool(s) in ${tools.pages} page(s); annotations: ${s.annotated} annotated, ${s.missingAnnotations} missing\n`);
       process.stdout.write(`    readOnlyHint: true=${s.readOnlyHint.true} false=${s.readOnlyHint.false} missing=${s.readOnlyHint.missing} invalid=${s.readOnlyHint.invalid}\n`);
       if (s.issues.length) {
-        for (const issue of s.issues.slice(0, 5)) process.stdout.write(`    issue: ${issue.tool}: ${issue.message}\n`);
+        for (const issue of s.issues.slice(0, 5)) process.stdout.write(`    issue: ${safeTerminal(issue.tool)}: ${safeTerminal(issue.message)}\n`);
       }
       if (tools.truncated) {
         process.stdout.write('    result truncated at probe limit (20 pages / 1000 tools); counts are partial\n');
       }
     }
   } else {
-    process.stdout.write(`FAIL ${displayUrlSafe(result.url)}\n`);
+    process.stdout.write(`FAIL ${safeTerminal(displayUrlSafe(result.url))}\n`);
     if (result.error) {
-      process.stdout.write(`  error [${result.error.code}] at ${result.error.stage}: ${result.error.message}\n`);
-      if (result.error.httpStatus) process.stdout.write(`  httpStatus: ${result.error.httpStatus}\n`);
-      if (result.error.wwwAuthenticate) process.stdout.write(`  www-authenticate: ${result.error.wwwAuthenticate}\n`);
-      if (result.error.hint) process.stdout.write(`  hint: ${result.error.hint}\n`);
+      process.stdout.write(`  error [${safeTerminal(result.error.code)}] at ${safeTerminal(result.error.stage)}: ${safeTerminal(result.error.message)}\n`);
+      if (result.error.httpStatus) process.stdout.write(`  httpStatus: ${safeTerminal(result.error.httpStatus)}\n`);
+      if (result.error.wwwAuthenticate) process.stdout.write(`  www-authenticate: ${safeTerminal(result.error.wwwAuthenticate)}\n`);
+      if (result.error.hint) process.stdout.write(`  hint: ${safeTerminal(result.error.hint)}\n`);
     }
   }
   process.stdout.write(`  cloudflare: detected=${result.cloudflare.detected} challenge=${result.cloudflare.challenge}\n`);
@@ -287,7 +302,9 @@ async function cmdProbe(argv) {
   let timeoutMs = 15000;
   if (flags.timeout !== undefined) {
     timeoutMs = Number(flags.timeout);
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new UsageError('--timeout must be a positive number of milliseconds.');
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+      throw new UsageError(`--timeout must be a positive number of milliseconds no greater than ${MAX_TIMEOUT_MS}.`);
+    }
   }
   const extraHeaders = Object.create(null);
   for (const raw of flags.header || []) {
@@ -317,7 +334,7 @@ async function cmdProbe(argv) {
             validation: error.validation || null,
           }, null, 2)}\n`);
         } else {
-          process.stderr.write(`INVALID CONFIG: ${error.message}\n`);
+          process.stderr.write(`INVALID CONFIG: ${safeTerminal(error.message)}\n`);
         }
         return 1;
       }
@@ -363,6 +380,6 @@ try {
 } catch (error) {
   const known = error instanceof UsageError || error instanceof ProbeInputError || error?.code === 'unknown_client';
   const message = known || !process.env.MCP_MATRIX_DEBUG ? (error?.message || String(error)) : (error?.stack || String(error));
-  process.stderr.write(`error: ${message}\n`);
+  process.stderr.write(`error: ${safeTerminal(message)}\n`);
   process.exitCode = 2;
 }

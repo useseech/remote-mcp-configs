@@ -3,9 +3,14 @@ import { ConfigParseError, parseJsonc } from './jsonc.mjs';
 import { parseToml } from './toml.mjs';
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const HEADER_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const HEADER_NON_LATIN1_RE = /[^\u0000-\u00ff]/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SERVER_NAME_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 const SENSITIVE_HEADER_RE = /(?:^|[-_])(?:authorization|authentication|auth|api[-_]?key|key|token|secret|cookie|password|passcode|credential|session)(?:$|[-_])/i;
+const UNKNOWN_PLACEHOLDER_RE = /\$\{|\$[A-Za-z_][A-Za-z0-9_]*|\{env:/;
+const LEADING_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const VSCODE_INPUT_TYPES = new Set(['promptString', 'pickString', 'command']);
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -13,6 +18,12 @@ function isObject(value) {
 
 function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function checkBooleanField(ctx, entry, key, path) {
+  if (hasOwn(entry, key) && typeof entry[key] !== 'boolean') {
+    ctx.error('invalid_field', displayPath(path, key), `"${key}" must be a boolean.`);
+  }
 }
 
 function displayPath(parent, key) {
@@ -91,6 +102,10 @@ function validateHeaders(ctx, headers, path, { variant, inputIds } = {}) {
     }
     if (HEADER_CONTROL_RE.test(value)) {
       ctx.error('invalid_header_value', valuePath, `Header "${name}" contains invalid control characters.`);
+      continue;
+    }
+    if (HEADER_NON_LATIN1_RE.test(value)) {
+      ctx.error('invalid_header_value', valuePath, `Header "${name}" contains characters outside the ISO-8859-1 HTTP header range.`);
       continue;
     }
     if (value !== value.trim()) {
@@ -228,19 +243,45 @@ function isSupportedUrlTemplate(value, clientId, variant) {
   if (value !== value.trim()) return false;
   const pattern = urlTemplatePattern(clientId, variant);
   if (!pattern || !pattern.test(value)) return false;
-  const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value);
+  const hasScheme = LEADING_SCHEME_RE.test(value);
   return hasScheme || /^(?:\$\{|\$[A-Za-z_]|\{env:)/.test(value);
 }
 
-function templateProbeUrl(value, clientId, variant) {
+function fallbackUrlForWholeTemplate(value, clientId, variant) {
+  if (clientId !== 'claude-code' && !(clientId === 'vscode' && variant === 'portable')) return null;
+  const match = /^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}$/.exec(value);
+  return match ? match[1] : null;
+}
+
+function templateProbeUrl(value, clientId, variant, inputDefaults = null) {
   const pattern = urlTemplatePattern(clientId, variant);
+  const hasScheme = LEADING_SCHEME_RE.test(value);
+  const wholeFallback = fallbackUrlForWholeTemplate(value, clientId, variant);
+  if (wholeFallback !== null) return wholeFallback;
   return value.replace(pattern, (match, offset, source) => {
+    const inputMatch = clientId === 'vscode' && variant !== 'portable'
+      ? /^\$\{input:([^}]+)\}$/.exec(match)
+      : null;
+    if (inputMatch && inputDefaults && inputDefaults.has(inputMatch[1])) {
+      return inputDefaults.get(inputMatch[1]);
+    }
+    if (!hasScheme && offset === 0) {
+      const fallbackMatch = /^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}$/.exec(match);
+      if (fallbackMatch) return fallbackMatch[1];
+      return 'https://placeholder.invalid/mcp';
+    }
     const previous = offset > 0 ? source[offset - 1] : '';
     const next = source[offset + match.length] || '';
     if (previous === '[' && next === ']') return '::1';
     if (previous === ':' || previous === ']' || /[0-9]/.test(previous)) return '1';
     return 'a';
   });
+}
+
+function findUnsupportedPlaceholder(value, clientId, variant) {
+  const pattern = urlTemplatePattern(clientId, variant);
+  const leftover = pattern ? value.replace(pattern, '') : value;
+  return UNKNOWN_PLACEHOLDER_RE.test(leftover);
 }
 
 function validateParsedUrl(ctx, parsed, path) {
@@ -268,7 +309,7 @@ function validateParsedUrl(ctx, parsed, path) {
   }
 }
 
-function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
+function validateUrl(ctx, value, path, { variant, inputIds, inputDefaults } = {}) {
   if (typeof value !== 'string') {
     ctx.error('invalid_url', path, 'URL must be a string.');
     return null;
@@ -280,7 +321,7 @@ function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
   if (value !== value.trim()) {
     ctx.error('url_whitespace', path, 'URL has leading or trailing whitespace.');
   }
-  if (/[\u0000-\u001f\u007f]/.test(value)) {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) {
     ctx.error('invalid_url', path, 'URL contains control characters (value omitted to avoid echoing secrets).');
     return null;
   }
@@ -297,19 +338,30 @@ function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
         }
       }
     }
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value)) {
-      let parsed;
-      try {
-        parsed = new URL(templateProbeUrl(value, ctx.client.id, variant));
-      } catch {
-        ctx.error('invalid_url', path, 'URL template is not a valid absolute URL after substituting placeholders (value omitted to avoid echoing secrets).');
-        return null;
-      }
-      validateParsedUrl(ctx, parsed, path);
+    if (findUnsupportedPlaceholder(value, ctx.client.id, variant)) {
+      ctx.error('invalid_url', path, 'URL contains a placeholder that this client does not document (value omitted to avoid echoing secrets).');
+      return null;
     }
+    const probeValue = templateProbeUrl(value, ctx.client.id, variant, inputDefaults);
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(probeValue)) {
+      ctx.error('invalid_url', path, 'URL template resolves to a value containing control characters (value omitted to avoid echoing secrets).');
+      return null;
+    }
+    if (probeValue !== probeValue.trim()) {
+      ctx.error('invalid_url', path, 'URL template resolves to a value with leading or trailing whitespace (value omitted to avoid echoing secrets).');
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = new URL(probeValue);
+    } catch {
+      ctx.error('invalid_url', path, 'URL template is not a valid absolute URL after substituting placeholders (value omitted to avoid echoing secrets).');
+      return null;
+    }
+    validateParsedUrl(ctx, parsed, path);
     return null;
   }
-  if (/\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{env:[^}]+\}/.test(value)) {
+  if (findUnsupportedPlaceholder(value, ctx.client.id, variant)) {
     ctx.error('invalid_url', path, 'URL contains a placeholder that this client does not document (value omitted to avoid echoing secrets).');
     return null;
   }
@@ -325,7 +377,11 @@ function validateUrl(ctx, value, path, { variant, inputIds } = {}) {
 }
 
 function registerServer(ctx, server) {
-  const parsed = validateUrl(ctx, server.url, server.urlPath, { variant: server.variant, inputIds: server.inputIds });
+  const parsed = validateUrl(ctx, server.url, server.urlPath, {
+    variant: server.variant,
+    inputIds: server.inputIds,
+    inputDefaults: server.inputDefaults,
+  });
   const urlIsTemplate = parsed === null && typeof server.url === 'string' && isSupportedUrlTemplate(server.url, ctx.client.id, server.variant);
   const headerNames = validateHeaders(ctx, server.headers, server.headersPath, {
     variant: server.variant,
@@ -336,7 +392,7 @@ function registerServer(ctx, server) {
     url: parsed ? `${parsed.origin}${parsed.pathname}` : null,
     transport: 'streamable-http',
     variant: server.variant,
-    disabled: Boolean(server.disabled),
+    disabled: server.disabled === true,
     headers: headerNames,
   };
   if (urlIsTemplate) normalized.urlHasPlaceholder = true;
@@ -373,6 +429,9 @@ function eachServer(ctx, servers, topPath, visit) {
       ctx.error('invalid_server_name', path, 'Server name must not be empty.');
     } else if (name !== name.trim()) {
       ctx.warn('server_name_whitespace', path, 'Server name has leading or trailing whitespace.');
+    }
+    if (SERVER_NAME_CONTROL_RE.test(name)) {
+      ctx.error('invalid_server_name', path, 'Server name contains control characters.');
     }
     if (!isObject(entry)) {
       ctx.error('invalid_server_entry', path, 'Server entry must be an object.');
@@ -427,6 +486,7 @@ function validateCursor(root, ctx) {
     if (hasOwn(entry, 'type') && !['http', 'streamableHttp', 'streamable-http'].includes(entry.type)) {
       ctx.error('invalid_type', displayPath(path, 'type'), 'Cursor entry type must be "http" when present; invalid value omitted.');
     }
+    checkBooleanField(ctx, entry, 'disabled', path);
     checkUnknownKeys(ctx, entry, allowed, path);
     registerServer(ctx, {
       name,
@@ -435,7 +495,7 @@ function validateCursor(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant,
-      disabled: entry.disabled,
+      disabled: entry.disabled === true,
     });
   });
 }
@@ -485,7 +545,6 @@ function validateClaudeCode(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant: 'mcp-json',
-      disabled: entry.disabled,
     });
   });
 }
@@ -553,21 +612,38 @@ function validateCodex(root, ctx) {
       }
     }
     const httpHeadersPath = displayPath(path, 'http_headers');
-    if (hasOwn(entry, 'http_headers')) {
-      validateHeaders(ctx, entry.http_headers, httpHeadersPath, { variant: 'codex' });
+    const headerNameOwner = new Map();
+    if (isObject(entry.http_headers)) {
+      for (const headerName of Object.keys(entry.http_headers)) {
+        const lower = headerName.toLowerCase();
+        if (!headerNameOwner.has(lower)) headerNameOwner.set(lower, headerName);
+      }
     }
     let envHttpHeaders;
     if (hasOwn(entry, 'env_http_headers')) {
+      const envHeadersPath = displayPath(path, 'env_http_headers');
       if (!isObject(entry.env_http_headers)) {
-        ctx.error('invalid_env_http_headers', displayPath(path, 'env_http_headers'), '"env_http_headers" must be a table mapping header names to environment variable names.');
+        ctx.error('invalid_env_http_headers', envHeadersPath, '"env_http_headers" must be a table mapping header names to environment variable names.');
       } else {
         envHttpHeaders = {};
         for (const [headerName, envName] of Object.entries(entry.env_http_headers)) {
+          const valuePath = displayPath(envHeadersPath, headerName);
+          const lower = headerName.toLowerCase();
+          if (headerNameOwner.has(lower)) {
+            ctx.error(
+              'duplicate_header_name',
+              valuePath,
+              `Header "${headerName}" duplicates "${headerNameOwner.get(lower)}" ignoring case across http_headers/env_http_headers.`,
+              'Keep only one header per name; remove the duplicate from one table.',
+            );
+          } else {
+            headerNameOwner.set(lower, headerName);
+          }
           if (!HEADER_NAME_RE.test(headerName)) {
-            ctx.error('invalid_header_name', displayPath(displayPath(path, 'env_http_headers'), headerName), `Header name ${JSON.stringify(headerName)} is not valid.`);
+            ctx.error('invalid_header_name', valuePath, `Header name ${JSON.stringify(headerName)} is not valid.`);
           }
           if (typeof envName !== 'string' || !ENV_NAME_RE.test(envName)) {
-            ctx.error('invalid_env_var_name', displayPath(displayPath(path, 'env_http_headers'), headerName), 'Value must be an environment variable name.');
+            ctx.error('invalid_env_var_name', valuePath, 'Value must be an environment variable name.');
           } else {
             Object.defineProperty(envHttpHeaders, headerName, {
               value: envName,
@@ -579,17 +655,15 @@ function validateCodex(root, ctx) {
         }
       }
     }
-    if (bearerTokenEnvVar && isObject(entry.http_headers)) {
-      const hasAuth = Object.keys(entry.http_headers).some((key) => /^authorization$/i.test(key));
-      if (hasAuth) {
-        ctx.warn('redundant_auth', path, 'Both bearer_token_env_var and an Authorization http_header are configured; remove one to avoid ambiguous authentication.');
-      }
+    const hasAuthHeader = (value) => isObject(value) && Object.keys(value).some((key) => /^authorization$/i.test(key));
+    if (bearerTokenEnvVar && (hasAuthHeader(entry.http_headers) || hasAuthHeader(entry.env_http_headers))) {
+      ctx.warn('redundant_auth', path, 'Both bearer_token_env_var and an Authorization header are configured; remove one to avoid ambiguous authentication.');
     }
     registerServer(ctx, {
       name,
       url: entry.url,
       urlPath: displayPath(path, 'url'),
-      headers: isObject(entry.http_headers) ? entry.http_headers : undefined,
+      headers: entry.http_headers,
       headersPath: httpHeadersPath,
       variant: 'codex',
       disabled: entry.enabled === false,
@@ -625,6 +699,7 @@ function validateVscode(root, ctx) {
   }
 
   const inputIds = new Set();
+  const inputDefaults = new Map();
   if (hasOwn(root, 'inputs')) {
     if (variant === 'portable') {
       ctx.warn('inputs_editor_only', '$.inputs', 'Portable Copilot config does not support "inputs"; this is an editor-managed field.');
@@ -646,8 +721,15 @@ function validateVscode(root, ctx) {
           ctx.error('duplicate_input_id', displayPath(path, 'id'), `Duplicate input id "${input.id}".`);
         }
         inputIds.add(input.id);
-        if (typeof input.type !== 'string') {
-          ctx.error('invalid_inputs', displayPath(path, 'type'), 'Input definition needs a type (promptString, pickString, or command).');
+        if (typeof input.type !== 'string' || !VSCODE_INPUT_TYPES.has(input.type)) {
+          ctx.error('invalid_inputs', displayPath(path, 'type'), 'Input definition needs a valid type (promptString, pickString, or command).');
+        }
+        if (hasOwn(input, 'default')) {
+          if (typeof input.default !== 'string') {
+            ctx.error('invalid_inputs', displayPath(path, 'default'), 'Input definition "default" must be a string when present.');
+          } else {
+            inputDefaults.set(input.id, input.default);
+          }
         }
       });
     }
@@ -674,6 +756,7 @@ function validateVscode(root, ctx) {
     if ([...editorOnly].some((key) => hasOwn(entry, key))) {
       ctx.warn('editor_only_field', path, 'Editor-only fields (envFile/dev/sandboxEnabled/sandbox) do not apply to remote HTTP servers or portable configs.');
     }
+    checkBooleanField(ctx, entry, 'disabled', path);
     checkUnknownKeys(ctx, entry, new Set([...allowed, ...editorOnly]), path);
     if (!hasOwn(entry, 'url')) {
       if (!hasOwn(entry, 'serverUrl') && !hasOwn(entry, 'httpUrl')) {
@@ -688,8 +771,9 @@ function validateVscode(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant,
-      disabled: entry.disabled,
+      disabled: entry.disabled === true,
       inputIds,
+      inputDefaults: variant === 'editor' ? inputDefaults : null,
     });
   });
 }
@@ -703,7 +787,7 @@ function validateWindsurf(root, ctx) {
     ctx.error('missing_mcp_servers', '$', 'Expected a top-level "mcpServers" object in mcp_config.json.');
     return;
   }
-  const allowed = new Set(['serverUrl', 'url', 'headers', 'disabledTools', 'type', 'disabled']);
+  const allowed = new Set(['serverUrl', 'url', 'headers', 'disabledTools', 'disabled']);
   eachServer(ctx, root.mcpServers, '$.mcpServers', (name, entry, path) => {
     if (hasOwn(entry, 'command')) {
       ctx.error('stdio_target', path, 'This validator targets remote Streamable HTTP servers; this entry looks like stdio.');
@@ -723,6 +807,7 @@ function validateWindsurf(root, ctx) {
       }
       return;
     }
+    checkBooleanField(ctx, entry, 'disabled', path);
     checkUnknownKeys(ctx, entry, allowed, path);
     registerServer(ctx, {
       name,
@@ -731,7 +816,7 @@ function validateWindsurf(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant: 'mcp-config',
-      disabled: entry.disabled,
+      disabled: entry.disabled === true,
     });
   });
 }
@@ -764,6 +849,7 @@ function validateCline(root, ctx) {
         return;
       }
       checkUnknownKeys(ctx, entry, nestedAllowed, path);
+      checkBooleanField(ctx, entry, 'disabled', path);
       const transport = entry.transport;
       const transportPath = displayPath(path, 'transport');
       checkUnknownKeys(ctx, transport, transportAllowed, transportPath);
@@ -793,11 +879,12 @@ function validateCline(root, ctx) {
         headers: transport.headers,
         headersPath: displayPath(transportPath, 'headers'),
         variant: 'nested-transport',
-        disabled: entry.disabled,
+        disabled: entry.disabled === true,
       });
       return;
     }
 
+    checkBooleanField(ctx, entry, 'disabled', path);
     checkUnknownKeys(ctx, entry, flatAllowed, path);
     checkUrlAliases(ctx, entry, path, {
       allowedKeys: flatAllowed,
@@ -833,7 +920,7 @@ function validateCline(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant: 'flat',
-      disabled: entry.disabled,
+      disabled: entry.disabled === true,
     });
   });
 }
@@ -915,7 +1002,7 @@ function validateOpencode(root, ctx) {
       headers: entry.headers,
       headersPath: displayPath(path, 'headers'),
       variant: 'opencode-v2',
-      disabled: entry.disabled,
+      disabled: entry.disabled === true,
     });
   });
 }
@@ -1029,6 +1116,29 @@ const VALIDATORS = {
   gemini: validateGemini,
 };
 
+function detectClientFromParsed(root) {
+  if (!isObject(root)) return null;
+  if (isObject(root.mcp) && isObject(root.mcp.servers)) {
+    const entries = Object.values(root.mcp.servers).filter(isObject);
+    const looksLikeCursorSettings = entries.some((entry) => (
+      entry.type === 'http' || entry.type === 'streamableHttp' || entry.type === 'streamable-http'
+    ));
+    const looksLikeOpenCode = entries.some((entry) => (
+      entry.type === 'remote' || hasOwn(entry, 'oauth') || hasOwn(entry, 'codemode')
+    ));
+    if (looksLikeCursorSettings && !looksLikeOpenCode) return 'cursor';
+    return 'opencode';
+  }
+  if (isObject(root.mcpServers)) {
+    const entries = Object.values(root.mcpServers).filter(isObject);
+    if (entries.some((entry) => hasOwn(entry, 'httpUrl'))) return 'gemini';
+    if (entries.some((entry) => hasOwn(entry, 'serverUrl'))) return 'windsurf';
+    if (entries.some((entry) => entry.type === 'streamableHttp' || hasOwn(entry, 'transport'))) return 'cline';
+  }
+  if (isObject(root.servers)) return 'vscode';
+  return null;
+}
+
 export function detectClient({ fileName = '', content = '' } = {}) {
   const normalized = String(fileName).replace(/\\/g, '/').toLowerCase();
   const base = normalized.split('/').pop() || '';
@@ -1045,7 +1155,13 @@ export function detectClient({ fileName = '', content = '' } = {}) {
 
   const source = String(content);
   if (source.includes('mcp_servers') && /^\s*\[/m.test(source)) return 'codex';
-  if (/"mcp"\s*:\s*\{[\s\S]*"servers"\s*:/.test(source)) return 'opencode';
+  try {
+    const detected = detectClientFromParsed(parseJsonc(source));
+    if (detected) return detected;
+  } catch {
+    // Fall through to conservative content sniffing for malformed JSON/JSONC.
+  }
+  if (/"mcp"\s*:\s*\{[^{}]*"servers"\s*:/.test(source)) return 'opencode';
   if (/"httpUrl"\s*:/.test(source)) return 'gemini';
   if (/"serverUrl"\s*:/.test(source)) return 'windsurf';
   if (/"transport"\s*:\s*\{/.test(source)) return 'cline';

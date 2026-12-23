@@ -568,3 +568,167 @@ test('loadProbeTargetFromConfig selects a named server and surfaces validation e
   assert.equal(vscodeTarget.url, 'https://default.example/mcp');
   assert.equal(vscodeTarget.headers.Authorization, 'Bearer default-token');
 });
+
+test('probe rejects unsafe protocol versions and non-ISO-8859-1 headers before sending follow-up requests', async () => {
+  let calls = 0;
+  const result = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    headers: { Authorization: 'Bearer protocol-secret-123' },
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          protocolVersion: '2025-11-25\u001b[31mFORGED\r\nBearer protocol-secret-123',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'bad' },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess' } });
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'invalid_mcp_response');
+  assert.equal(result.error.stage, 'initialize');
+  assert.match(result.error.message, /protocolVersion/);
+  assert.equal(JSON.stringify(result).includes('protocol-secret-123'), false);
+  assert.equal(JSON.stringify(result).includes('\u001b'), false);
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', protocolVersion: 'bad\r\nvalue', fetchImpl: async () => new Response('{}') }),
+    (error) => error instanceof ProbeInputError && /protocolVersion/.test(error.message),
+  );
+});
+
+test('probe counts malformed tool entries and sanitizes server-provided names and messages', async () => {
+  const result = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === 'initialize') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'x' } },
+        }), { status: 200, headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess' } });
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          tools: [
+            null,
+            { description: 'missing name' },
+            { name: 'evil\u001b[31m\r\nFORGED', annotations: 'bad' },
+            { name: 'ok', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+          ],
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  const summary = result.toolsList.summary;
+  assert.equal(summary.total, 4);
+  assert.equal(summary.annotated, 1);
+  assert.equal(summary.missingAnnotations, 2);
+  assert.equal(summary.invalidAnnotations, 1);
+  for (const field of ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint']) {
+    const counts = summary[field];
+    assert.equal(counts.true + counts.false + counts.missing + counts.invalid, summary.total, field);
+  }
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes('\u001b'), false);
+  assert.match(serialized, /evil\\\\u001b\[31m\\\\r\\\\nFORGED/);
+  assert.ok(summary.issues.some((issue) => issue.message === 'Tool entry has no string name.'));
+});
+
+test('probe marks Cloudflare challenge state on follow-up requests', async () => {
+  const server = await startMockMcpServer();
+  try {
+    const result = await probeMcp({ url: `${server.base}/cf-followup` });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'cloudflare_challenge');
+    assert.equal(result.error.stage, 'initialized');
+    assert.equal(result.cloudflare.detected, true);
+    assert.equal(result.cloudflare.challenge, true);
+  } finally {
+    await server.close();
+  }
+});
+
+test('probe enforces header byte/whitespace rules, timeout bounds and response size limit', async () => {
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { 'X-Test': 'тест' }, fetchImpl: async () => new Response('{}') }),
+    (error) => error instanceof ProbeInputError && /ISO-8859-1/.test(error.message),
+  );
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', headers: { 'X-Test': ' value ' }, fetchImpl: async () => new Response('{}') }),
+    (error) => error instanceof ProbeInputError && /leading or trailing whitespace/.test(error.message),
+  );
+  await assert.rejects(
+    () => probeMcp({ url: 'https://mcp.example.com/mcp', timeoutMs: 2_147_483_648, fetchImpl: async () => new Response('{}') }),
+    (error) => error instanceof ProbeInputError && /2147483647/.test(error.message),
+  );
+  assert.throws(
+    () => parseHeaderArg('X-Test: тест'),
+    (error) => error instanceof ProbeInputError && /ISO-8859-1/.test(error.message),
+  );
+  assert.throws(
+    () => parseHeaderArg('X-Test: bad\u009bvalue'),
+    (error) => error instanceof ProbeInputError && /control characters/.test(error.message),
+  );
+  const tooBig = '{"jsonrpc":"2.0","id":1,"result":{"blob":"' + 'a'.repeat(8 * 1024 * 1024) + '"}}';
+  const limited = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    fetchImpl: async () => new Response(tooBig, { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+  assert.equal(limited.ok, false);
+  assert.equal(limited.error.code, 'response_too_large');
+  assert.equal(limited.error.stage, 'initialize');
+  assert.equal(limited.error.httpStatus, 200);
+  const bom = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    fetchImpl: async (url, init) => {
+      const request = JSON.parse(init.body);
+      if (request.method === 'initialize') {
+        return new Response('\ufeff' + JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'bom' } },
+        }), { status: 200, headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess' } });
+      }
+      if (request.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      return new Response('\ufeff' + JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { tools: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(bom.ok, true, JSON.stringify(bom.error));
+  assert.equal(bom.initialize.serverInfo.name, 'bom');
+});
+
+test('probe safely handles deeply nested serverInfo objects without overflowing the stack', async () => {
+  const depth = 5000;
+  const nested = '{"a":'.repeat(depth) + '1' + '}'.repeat(depth);
+  const result = await probeMcp({
+    url: 'https://mcp.example.com/mcp',
+    fetchImpl: async (url, init) => {
+      const request = JSON.parse(init.body);
+      if (request.method === 'initialize') {
+        return new Response(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":${nested}}}`, {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sess' },
+        });
+      }
+      if (request.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { tools: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.ok(JSON.stringify(result.initialize.serverInfo).includes('<truncated>'));
+});

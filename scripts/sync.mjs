@@ -60,13 +60,11 @@ if (!fs.existsSync(readmePath)) {
   }
 }
 
-if (checkOnly) {
-  if (problems.length) {
-    for (const problem of problems) process.stderr.write(`out of sync: ${problem}\n`);
-    process.exitCode = 1;
-  } else {
-    process.stdout.write(`OK: ${CLIENTS.length} template configs and README blocks are in sync\n`);
-  }
+if (problems.length) {
+  for (const problem of problems) process.stderr.write(`out of sync: ${problem}\n`);
+  process.exitCode = 1;
+} else if (checkOnly) {
+  process.stdout.write(`OK: ${CLIENTS.length} template configs and README blocks are in sync\n`);
 } else {
   process.stdout.write(`synced ${CLIENTS.length} template configs and README blocks\n`);
 }

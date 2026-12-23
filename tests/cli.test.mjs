@@ -286,3 +286,34 @@ test('probe CLI rejects bad usage with exit code 2', async () => {
     assert.match(run.stderr, /^error: /);
   }
 });
+
+test('human-readable CLI output escapes server/config controlled terminal control characters', async (t) => {
+  const server = await startMockMcpServer();
+  t.after(() => server.close());
+  const human = await runCliAsync(['probe', '--url', `${server.base}/inject-human`]);
+  assert.equal(human.status, 0, human.stderr + human.stdout);
+  assert.equal(human.stdout.includes('\u001b'), false);
+  assert.equal(human.stdout.includes('\r'), false);
+  assert.match(human.stdout, /evil\\u001b\[2J\\u001b\[31mFORGED\\r\\nOK https:\/\/trusted/);
+  const dir = tempDir(t);
+  const hostileConfig = path.join(dir, 'hostile.json');
+  fs.writeFileSync(hostileConfig, JSON.stringify({
+    mcpServers: { 'evil\u001b[31m\nFORGED': { url: 'https://a.example/mcp' } },
+  }));
+  const validated = runCli(['validate', '--client', 'cursor', hostileConfig]);
+  assert.equal(validated.status, 1);
+  assert.equal(validated.stdout.includes('\u001b'), false);
+  assert.match(validated.stdout, /ERROR invalid_server_name/);
+  assert.match(validated.stdout, /evil\\u001b\[31m\\nFORGED/);
+});
+
+test('probe rejects non-Latin-1 headers and overflowing timeouts before any network request', async () => {
+  const nonLatin = await runCliAsync(['probe', '--url', 'https://mcp.example.com/mcp', '--header', 'X-Test: тест', '--json']);
+  assert.equal(nonLatin.status, 2);
+  assert.match(nonLatin.stderr, /ISO-8859-1/);
+  assert.equal(nonLatin.stderr.includes('тест'), false);
+  const overflow = await runCliAsync(['probe', '--url', 'https://mcp.example.com/mcp', '--timeout', '9999999999', '--json']);
+  assert.equal(overflow.status, 2);
+  assert.match(overflow.stderr, /2147483647/);
+  assert.equal(overflow.stderr.includes('TimeoutOverflowWarning'), false);
+});

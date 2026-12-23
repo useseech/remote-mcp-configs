@@ -358,8 +358,97 @@ test('detectClient uses file names and content and returns null when ambiguous',
   assert.equal(detectClient({ fileName: 'configs/cline.cline_mcp_settings.json', content: '{}' }), 'cline');
   assert.equal(detectClient({ fileName: 'opencode.jsonc', content: '{}' }), 'opencode');
   assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcp":{"servers":{}}}' }), 'opencode');
+  assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcp":{"servers":{"x":{"type":"http","url":"https://a.example/mcp"}}}}' }), 'cursor');
+  assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcp":{"servers":{"x":{"type":"remote","url":"https://a.example/mcp"}}}}' }), 'opencode');
+  assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcp":{"x":1},"servers":{}}' }), 'vscode');
   assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcpServers":{"x":{"httpUrl":"https://a"}}}' }), 'gemini');
   assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcpServers":{"x":{"serverUrl":"https://a"}}}' }), 'windsurf');
   assert.equal(detectClient({ fileName: 'foo.json', content: '{"servers":{}}' }), 'vscode');
   assert.equal(detectClient({ fileName: 'foo.json', content: '{"mcpServers":{}}' }), null);
+});
+
+test('URL template validation rejects mixed/unsupported placeholders and validates static defaults/fallbacks', () => {
+  assertError('cursor', json({ mcpServers: { x: { url: 'https://${env:HOST}/$MCP_TOKEN' } } }), 'invalid_url');
+  assertError('cursor', json({ mcpServers: { x: { url: 'https://${env:HOST}/${input:token}/mcp' } } }), 'invalid_url');
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://${HOST}/${env:TOKEN}/mcp' } } }), 'invalid_url');
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://${HOST}/${UNCLOSED' } } }), 'invalid_url');
+  const claudeFallback = validate('claude-code', json({
+    mcpServers: { x: { type: 'http', url: '${MCP_URL:-https://safe.example/mcp}?token=abc' } },
+  }));
+  assert.equal(claudeFallback.valid, true, json(claudeFallback.errors));
+  assert.ok(hasCode(claudeFallback.warnings, 'secret_in_url'));
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: '${MCP_URL:-http://insecure.example/mcp}' } } }), 'insecure_http');
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: '${MCP_URL:-http://insecure.example/mcp}?x=1' } } }), 'insecure_http');
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: '${MCP_URL:-https://user:pass@example.com/mcp}' } } }), 'embedded_credentials');
+  const geminiFull = validate('gemini', json({ mcpServers: { x: { httpUrl: '${MCP_URL}?token=abc' } } }));
+  assert.equal(geminiFull.valid, true, json(geminiFull.errors));
+  assert.ok(hasCode(geminiFull.warnings, 'secret_in_url'));
+  assertError('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint', default: 'http://insecure.example/mcp' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }), 'insecure_http');
+  assertError('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint', default: 'https://user:pass@example.com/mcp' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }), 'embedded_credentials');
+  assertError('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint', default: 'https://default.example/mcp\n' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }), 'invalid_url');
+  const vscodeDefault = validate('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint', default: 'https://default.example/mcp' }],
+    servers: { x: { type: 'http', url: '${input:endpoint}' } },
+  }));
+  assert.equal(vscodeDefault.valid, true, json(vscodeDefault.errors));
+  assertError('vscode', json({
+    inputs: [{ type: 'not-a-type', id: 'endpoint' }],
+    servers: { x: { type: 'http', url: 'https://a.example/mcp' } },
+  }), 'invalid_inputs');
+  assertError('vscode', json({
+    inputs: [{ type: 'promptString', id: 'endpoint', default: 42 }],
+    servers: { x: { type: 'http', url: 'https://a.example/mcp' } },
+  }), 'invalid_inputs');
+});
+
+test('Codex headers are validated once and cannot duplicate across or within maps', () => {
+  const literal = validate('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nhttp_headers = { Authorization = "Bearer literal-token" }\n', 'config.toml');
+  assert.equal(literal.valid, true);
+  assert.equal(literal.warnings.filter((item) => item.code === 'literal_auth_header').length, 1);
+  const invalid = validate('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nhttp_headers = { Authorization = "Bearer bad\\u0000value" }\n', 'config.toml');
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.errors.filter((item) => item.code === 'invalid_header_value').length, 1);
+  assertError('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nhttp_headers = { Authorization = "Bearer a" }\nenv_http_headers = { authorization = "TOKEN" }\n', 'duplicate_header_name', 'config.toml');
+  assertError('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nenv_http_headers = { Authorization = "A", authorization = "B" }\n', 'duplicate_header_name', 'config.toml');
+  const redundantEnv = validate('codex', '[mcp_servers.x]\nurl = "https://a.example/mcp"\nbearer_token_env_var = "TOKEN"\nenv_http_headers = { Authorization = "AUTH_HEADER" }\n', 'config.toml');
+  assert.equal(redundantEnv.valid, true);
+  assert.ok(hasCode(redundantEnv.warnings, 'redundant_auth'));
+  assertError('codex', '[mcp_servers]\nx.url = "https://a.example/mcp"\n[mcp_servers.x]\nurl = "https://b.example/mcp"\n', 'duplicate_table', 'config.toml');
+});
+
+test('disabled flags must be booleans and Windsurf has no type field', () => {
+  assertError('cursor', json({ mcpServers: { x: { url: 'https://a.example/mcp', disabled: 'false' } } }), 'invalid_field');
+  assertError('vscode', json({ servers: { x: { type: 'http', url: 'https://a.example/mcp', disabled: 'false' } } }), 'invalid_field');
+  assertError('windsurf', json({ mcpServers: { x: { serverUrl: 'https://a.example/mcp', disabled: 0 } } }), 'invalid_field');
+  assertError('cline', json({ mcpServers: { x: { type: 'streamableHttp', url: 'https://a.example/mcp', disabled: 'no' } } }), 'invalid_field');
+  assertError('cline', json({ mcpServers: { x: { transport: { type: 'streamableHttp', url: 'https://a.example/mcp' }, disabled: 'no' } } }), 'invalid_field');
+  const windsurfType = validate('windsurf', json({ mcpServers: { x: { serverUrl: 'https://a.example/mcp', type: 'sse' } } }));
+  assert.equal(windsurfType.valid, true);
+  assert.ok(hasCode(windsurfType.warnings, 'unknown_key'));
+  const claudeDisabled = validate('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', disabled: true } } }));
+  assert.equal(claudeDisabled.valid, true);
+  assert.equal(claudeDisabled.servers[0].disabled, false);
+  assert.ok(hasCode(claudeDisabled.warnings, 'unknown_key'));
+});
+
+test('headers reject non-Latin-1 characters and control characters without echoing values, and server names reject controls', () => {
+  const secret = 'unicode-header-secret-123';
+  const nonLatin = validate('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', headers: { 'X-Test': secret + 'тест' } } } }));
+  assert.equal(nonLatin.valid, false);
+  assert.ok(hasCode(nonLatin.errors, 'invalid_header_value'));
+  assert.equal(JSON.stringify(nonLatin).includes(secret), false);
+  assertError('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', headers: { 'X-Test': 'bad\u009bvalue' } } } }), 'invalid_header_value');
+  const latin1 = validate('claude-code', json({ mcpServers: { x: { type: 'http', url: 'https://a.example/mcp', headers: { 'X-Test': 'café' } } } }));
+  assert.equal(latin1.valid, true, json(latin1.errors));
+  assertError('cursor', json({ mcpServers: { 'evil\nname': { url: 'https://a.example/mcp' } } }), 'invalid_server_name');
+  assertError('cursor', json({ mcpServers: { 'evil\u001bname': { url: 'https://a.example/mcp' } } }), 'invalid_server_name');
 });

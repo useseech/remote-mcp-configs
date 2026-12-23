@@ -87,3 +87,36 @@ test('parseToml rejects malformed input cleanly', () => {
     (error) => error.code === 'nesting_too_deep',
   );
 });
+
+test('parseToml rejects conflicting table redefinitions and preserves valid dotted-table merges', () => {
+  const invalid = [
+    'a.b = 1\n[a]\nc = 2',
+    '[a.b]\nc = 2\n[a]\nb.d = 3',
+    '[a]\nb = {c=1}\n[a.b]\nd = 2',
+    '[a]\nb.c = 1\n[a.b]\nd = 2',
+    '[a.b]\nc = 1\n[a]\nb.d = 2',
+    'a = {b=1}\n[a]\nc = 2',
+    'a = [1]\n[a]\nb = 2',
+    't = { a = { b = 1 }, a.c = 2 }',
+    't = { a = 1, a.b = 2 }',
+    't = { a.b = 1, a = 2 }',
+  ];
+  for (const source of invalid) {
+    assert.throws(
+      () => parseToml(source),
+      (error) => error instanceof ConfigParseError && ['duplicate_table', 'table_conflict', 'duplicate_key', 'parse_error'].includes(error.code),
+      JSON.stringify(source),
+    );
+  }
+  const valid = [
+    ['a.b = 1\n[a.c]\nd = 2', { a: { b: 1, c: { d: 2 } } }],
+    ['[a.b.c]\nx = 1\n[a]\nb.d = 2', { a: { b: { c: { x: 1 }, d: 2 } } }],
+    ['[a.b.c]\nx = 1\n[a.b]\nd = 2', { a: { b: { c: { x: 1 }, d: 2 } } }],
+    ['[a]\nb.c = 1\nb.d = 2', { a: { b: { c: 1, d: 2 } } }],
+    ['t = { a.b = 1, a.c = 2 }', { t: { a: { b: 1, c: 2 } } }],
+    ['a = {b.c=1}', { a: { b: { c: 1 } } }],
+  ];
+  for (const [source, expected] of valid) {
+    assert.deepEqual(parseToml(source), expected, JSON.stringify(source));
+  }
+});

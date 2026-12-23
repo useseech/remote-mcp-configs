@@ -9,6 +9,9 @@ function validateName(name) {
   if (name !== name.trim()) {
     throw new TypeError('Server name must not have leading or trailing whitespace.');
   }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    throw new TypeError('Server name must not contain control characters.');
+  }
   if (name.length > 64) {
     throw new TypeError('Server name must be 64 characters or fewer.');
   }
